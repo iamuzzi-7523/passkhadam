@@ -294,6 +294,9 @@ def migrate_database(db_path: Optional[str] = None) -> bool:
             reason TEXT,
             review_reason TEXT,
             requested_information TEXT,
+            employer_response TEXT,
+            employer_responded_at TIMESTAMP,
+            clarification_history_json TEXT,
             supporting_documents_json TEXT,
             reviewed_by VARCHAR(128),
             submitted_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -303,6 +306,9 @@ def migrate_database(db_path: Optional[str] = None) -> bool:
         );
         """)
         cursor.execute("CREATE INDEX IF NOT EXISTS ix_cat_auth_req_org_id ON category_authorization_requests (organization_id);")
+        ensure_column_exists(cursor, "category_authorization_requests", "employer_response", "TEXT")
+        ensure_column_exists(cursor, "category_authorization_requests", "employer_responded_at", "TIMESTAMP")
+        ensure_column_exists(cursor, "category_authorization_requests", "clarification_history_json", "TEXT")
 
         # 1.5 Partial Unique Index on Active Scopes
         cursor.execute("""

@@ -142,9 +142,16 @@ app.add_middleware(
 @app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception):
     logger.exception(f"Unhandled exception on {request.method} {request.url.path}: {exc}")
+    headers = {}
+    origin = request.headers.get("origin")
+    if origin and (origin in ALLOWED_ORIGINS or "*" in ALLOWED_ORIGINS):
+        headers["Access-Control-Allow-Origin"] = origin
+        headers["Access-Control-Allow-Credentials"] = "true"
+        headers["Vary"] = "Origin"
     return JSONResponse(
         status_code=500,
-        content={"detail": f"Internal server error: {str(exc)}"}
+        content={"detail": f"Internal server error: {str(exc)}"},
+        headers=headers
     )
 
 # Ensure database tables exist
@@ -292,7 +299,8 @@ def on_startup():
             gov_off.state = "Maharashtra"
             gov_off.official_email = "gov@maharashtra.gov.in"
             gov_off.phone = "+91-22-22020000"
-            gov_off.status = "ACTIVE"
+            if not gov_off.status:
+                gov_off.status = "ACTIVE"
             try:
                 existing_perms = json.loads(gov_off.permissions_json) if gov_off.permissions_json else []
             except Exception:

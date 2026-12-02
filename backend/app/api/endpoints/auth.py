@@ -73,6 +73,104 @@ LOCKED_OUT_EMAILS: Dict[str, float] = {}
 def hash_pw(password: str) -> str:
     return hashlib.sha256(password.encode("utf-8")).hexdigest()
 
+
+def _upsert_employer_organization_from_register(
+    db: Session,
+    user: DBUser,
+    req: UserRegister,
+    clean_email: str,
+    default_status: str = "PENDING_REVIEW",
+    seed_categories_if_new: bool = True
+) -> DBEmployerOrganization:
+    """Create or update DBEmployerOrganization preserving distinct registration & contact details."""
+    raw_reg_num = getattr(req, "registration_number", None)
+    raw_reg_ref = getattr(req, "registration_ref_number", None)
+    clean_reg_num = raw_reg_num.strip() if isinstance(raw_reg_num, str) and raw_reg_num.strip() else None
+    clean_reg_ref = raw_reg_ref.strip() if isinstance(raw_reg_ref, str) and raw_reg_ref.strip() else None
+    contact_ph = getattr(req, "contact_phone", None) or user.phone
+    biz_addr = getattr(req, "business_address", None)
+    if not biz_addr and getattr(req, "organization_address", None) and not str(req.organization_address).startswith("0x"):
+        biz_addr = req.organization_address
+
+    existing_org = db.query(DBEmployerOrganization).filter(DBEmployerOrganization.user_id == user.id).first()
+    if not existing_org:
+        final_reg_ref = clean_reg_ref or clean_reg_num or f"REG-{uuid.uuid4().hex[:8].upper()}"
+        final_reg_num = clean_reg_num or clean_reg_ref
+        org = DBEmployerOrganization(
+            user_id=user.id,
+            name=user.organization_name or getattr(req, "organization_name", None) or user.full_name,
+            registration_ref_number=final_reg_ref,
+            registration_number=final_reg_num,
+            registration_type=getattr(req, "registration_type", None) or "CIN",
+            business_type=getattr(req, "business_type", None) or "Private Limited",
+            nature_of_business=getattr(req, "nature_of_business", None) or "Construction & Infrastructure",
+            business_address=biz_addr or "Industrial Sector 4, Bengaluru, KA",
+            state_code=getattr(req, "state_code", None) or "KA",
+            expected_workforce=getattr(req, "expected_workforce", None) if getattr(req, "expected_workforce", None) is not None else 50,
+            official_email=clean_email,
+            contact_person=getattr(req, "contact_person", None) or user.full_name,
+            official_phone=user.phone,
+            phone=user.phone,
+            contact_phone=contact_ph,
+            org_address=user.organization_address,
+            status=default_status
+        )
+        db.add(org)
+        db.flush()
+
+        if seed_categories_if_new:
+            cats = getattr(req, "categories_requested", None) or ["Mason", "Electrician"]
+            lvls = getattr(req, "levels_requested", None) or ["Skilled", "Semi-Skilled"]
+            nats = getattr(req, "natures_requested", None) or ["Contract", "Project-Based"]
+            for idx, cat in enumerate(cats):
+                lvl = lvls[idx] if idx < len(lvls) else lvls[0]
+                nat = nats[idx] if idx < len(nats) else nats[0]
+                db.add(DBCategoryAuthorizationRequest(
+                    organization_id=org.id,
+                    category=cat,
+                    skill_level=lvl,
+                    nature_of_employment=nat,
+                    status="PENDING",
+                    is_active_scope=False,
+                    request_version=1
+                ))
+        return org
+
+    if req.organization_name:
+        existing_org.name = req.organization_name
+    if req.organization_status:
+        existing_org.status = req.organization_status
+    if not existing_org.org_address and user.organization_address:
+        existing_org.org_address = user.organization_address
+    if clean_reg_ref:
+        existing_org.registration_ref_number = clean_reg_ref
+    if clean_reg_num:
+        existing_org.registration_number = clean_reg_num
+    elif clean_reg_ref and not existing_org.registration_number:
+        existing_org.registration_number = clean_reg_ref
+    if getattr(req, "contact_person", None):
+        existing_org.contact_person = req.contact_person
+    elif req.full_name and not existing_org.contact_person:
+        existing_org.contact_person = req.full_name
+    if clean_email:
+        existing_org.official_email = clean_email
+    if user.phone:
+        existing_org.official_phone = user.phone
+        existing_org.contact_phone = contact_ph
+    if getattr(req, "business_type", None):
+        existing_org.business_type = req.business_type
+    if getattr(req, "nature_of_business", None):
+        existing_org.nature_of_business = req.nature_of_business
+    if biz_addr:
+        existing_org.business_address = biz_addr
+    if getattr(req, "state_code", None):
+        existing_org.state_code = req.state_code
+    if getattr(req, "expected_workforce", None) is not None:
+        existing_org.expected_workforce = req.expected_workforce
+    if getattr(req, "registration_type", None):
+        existing_org.registration_type = req.registration_type
+    return existing_org
+
 DEMO_ACCOUNTS = {
     "WORKER": {"email": "worker@passkhadam.org", "name": "Mohammed Uzair", "phone": "+91 9876543210"},
     "EMPLOYER": {"email": "employer@apexinfra.com", "name": "Apex Infrastructure Admin", "phone": "+91 9876543211"},
@@ -178,46 +276,14 @@ def register_user(
                 existing.organization_status = org_status
                 existing.status = "PENDING_REVIEW" if org_status == "PENDING_REVIEW" else "ACTIVE"
 
-                existing_org = db.query(DBEmployerOrganization).filter(DBEmployerOrganization.user_id == existing.id).first()
-                if not existing_org:
-                    reg_ref = getattr(req, "registration_number", None) or getattr(req, "registration_ref_number", None) or f"REG-{uuid.uuid4().hex[:8].upper()}"
-                    org = DBEmployerOrganization(
-                        user_id=existing.id,
-                        name=existing.organization_name,
-                        registration_ref_number=reg_ref,
-                        registration_number=reg_ref,
-                        business_type=getattr(req, "business_type", None) or "Private Limited",
-                        nature_of_business=getattr(req, "nature_of_business", None) or "Construction & Infrastructure",
-                        business_address="Industrial Sector 4, Bengaluru, KA",
-                        official_email=clean_email,
-                        contact_person=getattr(req, "contact_person", None) or existing.full_name,
-                        official_phone=existing.phone,
-                        phone=existing.phone,
-                        org_address=existing.organization_address,
-                        status=org_status
-                    )
-                    db.add(org)
-                    db.flush()
-
-                    cats_to_create = getattr(req, "categories_requested", None) or ["Mason", "Electrician"]
-                    for cat in cats_to_create:
-                        cat_req = DBCategoryAuthorizationRequest(
-                            organization_id=org.id,
-                            category=cat,
-                            skill_level="Skilled",
-                            nature_of_employment="Contract",
-                            status="PENDING",
-                            is_active_scope=False,
-                            request_version=1
-                        )
-                        db.add(cat_req)
-                else:
-                    if req.organization_name:
-                        existing_org.name = req.organization_name
-                    if req.organization_status:
-                        existing_org.status = req.organization_status
-                    if not existing_org.org_address and existing.organization_address:
-                        existing_org.org_address = existing.organization_address
+                _upsert_employer_organization_from_register(
+                    db=db,
+                    user=existing,
+                    req=req,
+                    clean_email=clean_email,
+                    default_status=org_status,
+                    seed_categories_if_new=True
+                )
             elif existing.role == "GOVERNMENT":
                 if req.organization_address:
                     existing.organization_address = req.organization_address
@@ -308,40 +374,15 @@ def register_user(
 
     # When employer, create DBEmployerOrganization and initial DBCategoryAuthorizationRequest entries
     if new_user.role == "EMPLOYER":
-        existing_org = db.query(DBEmployerOrganization).filter(DBEmployerOrganization.user_id == new_user.id).first()
-        if not existing_org:
-            reg_ref = getattr(req, "registration_number", None) or getattr(req, "registration_ref_number", None) or f"REG-{uuid.uuid4().hex[:8].upper()}"
-            org = DBEmployerOrganization(
-                user_id=new_user.id,
-                name=new_user.organization_name,
-                registration_ref_number=reg_ref,
-                registration_number=reg_ref,
-                business_type=getattr(req, "business_type", None) or "Private Limited",
-                nature_of_business=getattr(req, "nature_of_business", None) or "Construction & Infrastructure",
-                business_address="Industrial Sector 4, Bengaluru, KA",
-                official_email=clean_email,
-                contact_person=getattr(req, "contact_person", None) or new_user.full_name,
-                official_phone=new_user.phone,
-                phone=new_user.phone,
-                org_address=new_user.organization_address,
-                status="PENDING_REVIEW"
-            )
-            db.add(org)
-            db.flush()
-
-            cats_to_create = getattr(req, "categories_requested", None) or ["Mason", "Electrician"]
-            for cat in cats_to_create:
-                cat_req = DBCategoryAuthorizationRequest(
-                    organization_id=org.id,
-                    category=cat,
-                    skill_level="Skilled",
-                    nature_of_employment="Contract",
-                    status="PENDING",
-                    is_active_scope=False,
-                    request_version=1
-                )
-                db.add(cat_req)
-            db.commit()
+        _upsert_employer_organization_from_register(
+            db=db,
+            user=new_user,
+            req=req,
+            clean_email=clean_email,
+            default_status="PENDING_REVIEW",
+            seed_categories_if_new=True
+        )
+        db.commit()
 
     # If worker, create worker profile
     if new_user.role == "WORKER":

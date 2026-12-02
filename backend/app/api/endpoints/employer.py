@@ -3,7 +3,7 @@ import hashlib
 import secrets
 import uuid
 from datetime import datetime, timedelta
-from typing import List, Optional
+from typing import List, Optional, Dict, Any
 
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, Header, Query, status
 from sqlalchemy.orm import Session
@@ -27,8 +27,11 @@ from app.models.schemas import (
     EmployerActivationRequest,
     EmployerActivationResponse,
     CategoryAuthorizationRequestResponse,
+    CategoryMoreInfoResponseRequest,
     CredentialIssueRequest,
-    CredentialResponse
+    CredentialResponse,
+    append_clarification_history,
+    serialize_category_request
 )
 from app.core.auth import get_current_user
 from app.services.blockchain_service import blockchain_service
@@ -202,20 +205,34 @@ def register_organization(req: EmployerRegister, db: Session = Depends(get_db)):
             db.add(user)
             db.flush()
 
+        reg_ref = (getattr(req, "registration_ref_number", None) or "").strip() or reg_num
+        contact_ph = getattr(req, "contact_phone", None) or req.phone or "+91 9876543210"
+        reg_type = getattr(req, "registration_type", None) or "CIN"
+        reg_auth = getattr(req, "registration_authority", None) or "MCA"
+        st_code = getattr(req, "state_code", None) or "KA"
+        exp_wf = getattr(req, "expected_workforce", None)
+        if exp_wf is None:
+            exp_wf = 50
+
         org = db.query(DBEmployerOrganization).filter(DBEmployerOrganization.user_id == user.id).first()
         if not org:
             org = DBEmployerOrganization(
                 user_id=user.id,
                 name=req.company_name,
-                registration_ref_number=reg_num,
+                registration_ref_number=reg_ref,
                 registration_number=reg_num,
+                registration_type=reg_type,
+                registration_authority=reg_auth,
                 business_type=req.business_type or "Private Limited",
                 nature_of_business=req.nature_of_business or "Construction & Infrastructure",
                 business_address=req.business_address or "Industrial Sector 4, Bengaluru, KA",
+                state_code=st_code,
+                expected_workforce=exp_wf,
                 official_email=clean_email,
                 contact_person=req.contact_person or req.company_name,
                 official_phone=req.phone or "+91 9876543210",
                 phone=req.phone or "+91 9876543210",
+                contact_phone=contact_ph,
                 org_address=new_addr,
                 status="PENDING_REVIEW"
             )
@@ -223,9 +240,20 @@ def register_organization(req: EmployerRegister, db: Session = Depends(get_db)):
             db.flush()
         else:
             org.name = req.company_name
-            org.registration_ref_number = reg_num
+            org.registration_ref_number = reg_ref
             org.registration_number = reg_num
+            org.registration_type = reg_type
+            org.registration_authority = reg_auth
+            org.business_type = req.business_type or org.business_type or "Private Limited"
+            org.nature_of_business = req.nature_of_business or org.nature_of_business or "Construction & Infrastructure"
+            org.business_address = req.business_address or org.business_address or "Industrial Sector 4, Bengaluru, KA"
+            org.state_code = st_code
+            org.expected_workforce = exp_wf
             org.official_email = clean_email
+            org.contact_person = req.contact_person or org.contact_person or req.company_name
+            org.official_phone = req.phone or org.official_phone or "+91 9876543210"
+            org.phone = req.phone or org.phone or "+91 9876543210"
+            org.contact_phone = contact_ph
             org.org_address = new_addr
             org.status = "PENDING_REVIEW"
             db.flush()
@@ -616,27 +644,104 @@ def request_category(
         "request_version": req_ver
     }
 
-@router.get("/categories")
+@router.get("/categories", response_model=List[CategoryAuthorizationRequestResponse])
 def get_employer_categories(
     current_user: Optional[DBUser] = Depends(get_optional_current_user),
     db: Session = Depends(get_db)
 ):
     if current_user and current_user.role == "EMPLOYER":
         org = db.query(DBEmployerOrganization).filter(DBEmployerOrganization.user_id == current_user.id).first()
+        if not org and current_user.organization_address:
+            org = db.query(DBEmployerOrganization).filter(
+                DBEmployerOrganization.org_address == current_user.organization_address
+            ).first()
         if org:
             requests = db.query(DBCategoryAuthorizationRequest).filter(
                 DBCategoryAuthorizationRequest.organization_id == org.id
-            ).all()
-            return [{
-                "id": r.id,
-                "category": r.category,
-                "skill_level": r.skill_level,
-                "nature_of_employment": r.nature_of_employment,
-                "status": r.status,
-                "is_active_scope": bool(r.is_active_scope),
-                "request_version": r.request_version
-            } for r in requests]
+            ).order_by(DBCategoryAuthorizationRequest.submitted_at.desc()).all()
+            return [serialize_category_request(r, org=org) for r in requests]
     return []
+
+
+@router.post("/categories/{req_id}/respond", response_model=CategoryAuthorizationRequestResponse)
+@router.post("/category-requests/{req_id}/respond", response_model=CategoryAuthorizationRequestResponse)
+@router.post("/categories/{req_id}/more-info", response_model=CategoryAuthorizationRequestResponse)
+def respond_to_category_more_info(
+    req_id: int,
+    req: CategoryMoreInfoResponseRequest,
+    current_user: DBUser = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    if current_user.role not in ["EMPLOYER", "ADMIN"]:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Unauthorized: Only employers can respond to category clarification requests"
+        )
+
+    cat_req = db.query(DBCategoryAuthorizationRequest).filter(
+        DBCategoryAuthorizationRequest.id == req_id
+    ).first()
+    if not cat_req:
+        raise HTTPException(status_code=404, detail="Category authorization request not found")
+
+    if current_user.role == "EMPLOYER":
+        org = db.query(DBEmployerOrganization).filter(DBEmployerOrganization.user_id == current_user.id).first()
+        if not org and current_user.organization_address:
+            org = db.query(DBEmployerOrganization).filter(
+                DBEmployerOrganization.org_address == current_user.organization_address
+            ).first()
+        if not org or cat_req.organization_id != org.id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="You do not have permission to respond to this category request"
+            )
+    else:
+        org = db.query(DBEmployerOrganization).filter(DBEmployerOrganization.id == cat_req.organization_id).first()
+
+    if (cat_req.status or "").upper() != "MORE_INFO_REQUIRED":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Cannot submit clarification when category request status is '{cat_req.status}'; expected MORE_INFO_REQUIRED"
+        )
+
+    clean_response = (req.employer_response or "").strip()
+    if not clean_response:
+        raise HTTPException(status_code=400, detail="Clarification details cannot be empty")
+
+    previous_state = cat_req.status
+    cat_req.employer_response = clean_response
+    cat_req.employer_responded_at = datetime.utcnow()
+    cat_req.status = "PENDING_REVIEW"
+    cat_req.is_active_scope = False
+
+    if req.supporting_documents:
+        cat_req.supporting_documents_json = json.dumps(req.supporting_documents)
+
+    append_clarification_history(
+        cat_req=cat_req,
+        role="EMPLOYER",
+        action="EMPLOYER_RESPONSE",
+        message=clean_response,
+        actor=(org.name if org else None) or current_user.full_name or current_user.email
+    )
+
+    db.add(DBGovernanceAuditLog(
+        actor_firebase_uid=current_user.firebase_uid or f"uid_user_{current_user.id}",
+        actor_user_id=current_user.id,
+        actor_role=current_user.role,
+        action="RESPOND_CATEGORY_MORE_INFO",
+        target_type="CATEGORY_AUTHORIZATION_REQUEST",
+        target_id=str(cat_req.id),
+        previous_state=previous_state,
+        new_state="PENDING_REVIEW",
+        reason=clean_response,
+        request_id=str(uuid.uuid4()),
+        timestamp=datetime.utcnow()
+    ))
+
+    db.commit()
+    db.refresh(cat_req)
+    return serialize_category_request(cat_req, org=org)
 
 @router.post("/create-employment")
 def create_employment(
@@ -785,37 +890,54 @@ def issue_employer_credential(
     if not org and current_user.organization_address:
         org = db.query(DBEmployerOrganization).filter(DBEmployerOrganization.org_address == current_user.organization_address).first()
 
-    if org and org.status not in ["APPROVED", "ACTIVE"]:
+    if org and (org.status or "").upper() not in ["APPROVED", "ACTIVE"]:
         raise HTTPException(status_code=403, detail="Employer organization must be APPROVED or ACTIVE to issue credentials")
+    if not org and current_user.role == "EMPLOYER" and (current_user.organization_status or "").upper() not in ["APPROVED", "ACTIVE"]:
+        raise HTTPException(status_code=403, detail="Employer organization must be APPROVED or ACTIVE to issue credentials")
+
+    clean_did = (req.worker_did or "").strip()
+    clean_title = (req.title or "").strip()
+    if not clean_did:
+        raise HTTPException(status_code=400, detail="Worker DID is required")
+    if not clean_title:
+        raise HTTPException(status_code=400, detail="Credential title is required")
+
+    valid_days = max(1, min(3650, int(req.valid_days or 365)))
+    clean_skills = [str(s).strip() for s in (req.skills or []) if str(s).strip()]
 
     issuer_name = req.issuer_name or (org.name if org else None) or current_user.organization_name or current_user.full_name or "Approved Employer"
     issuer_addr = (org.org_address if org else None) or current_user.organization_address or "0xemp_official"
 
-    worker = db.query(DBWorkerProfile).filter(DBWorkerProfile.did == req.worker_did).first()
+    worker = db.query(DBWorkerProfile).filter(DBWorkerProfile.did == clean_did).first()
     if not worker:
         raise HTTPException(status_code=404, detail="Worker with specified DID not found")
 
     cred_uuid = f"cred-emp-{uuid.uuid4().hex[:10]}"
-    expires_at = datetime.utcnow() + timedelta(days=req.valid_days or 365)
+    now_dt = datetime.utcnow()
+    expires_at = now_dt + timedelta(days=valid_days)
 
     new_cred = DBWorkerCredential(
         credential_id=cred_uuid,
-        worker_did=req.worker_did,
+        worker_did=worker.did or clean_did,
         worker_id=worker.id,
-        title=req.title,
-        credential_type=req.credential_type or "Experience",
+        title=clean_title,
+        credential_type=(req.credential_type or "Skill").strip() or "Skill",
         issuer_name=issuer_name,
         issuer_address=issuer_addr,
         issuer_role="EMPLOYER",
         status="VALID",
-        skills_json=json.dumps(req.skills or []),
+        skills_json=json.dumps(clean_skills),
         metadata_json=json.dumps(req.metadata or {}),
-        created_at=datetime.utcnow(),
+        created_at=now_dt,
         expires_at=expires_at
     )
-    db.add(new_cred)
-    db.commit()
-    db.refresh(new_cred)
+    try:
+        db.add(new_cred)
+        db.commit()
+        db.refresh(new_cred)
+    except Exception as e:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=f"Failed to persist credential: {str(e)}")
 
     return CredentialResponse(
         id=new_cred.credential_id,
@@ -825,7 +947,7 @@ def issue_employer_credential(
         issuer_role="EMPLOYER",
         status="VALID",
         worker_did=new_cred.worker_did,
-        skills=req.skills or [],
+        skills=clean_skills,
         metadata=req.metadata or {},
         anchored=True,
         created_at=new_cred.created_at.strftime("%Y-%m-%d"),

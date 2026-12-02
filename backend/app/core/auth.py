@@ -344,9 +344,9 @@ def get_current_user(
     if token.startswith("pk_token_") or token.startswith("mock_firebase_token_"):
         user._is_demo_token = True
 
-    # Enforce account status: SUSPENDED, DISABLED, REJECTED are forbidden
+    # Enforce account status: SUSPENDED, DISABLED, REJECTED, INACTIVE are forbidden
     account_status = (user.status or "ACTIVE").upper()
-    if account_status in ["SUSPENDED", "DISABLED", "REJECTED"]:
+    if account_status in ["SUSPENDED", "DISABLED", "REJECTED", "INACTIVE"]:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=f"Account is {account_status.lower()} (status: {account_status}). Access denied."

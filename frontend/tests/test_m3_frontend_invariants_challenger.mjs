@@ -53,52 +53,33 @@ const stepperPath = path.join(SRC_DIR, 'components', 'common', 'VerificationStep
 assert(fs.existsSync(stepperPath), `VerificationStepper.jsx must exist at ${stepperPath}`);
 const stepperSrc = fs.readFileSync(stepperPath, 'utf-8');
 
-await runTest('QRImageUploader contains role-aware zero-camera endpoint resolution', () => {
-  assert(
-    qrUploaderSrc.includes('/api/v1/government/demo-worker-qr'),
-    'Must target government demo worker QR endpoint for government verifiers'
-  );
-  assert(
-    qrUploaderSrc.includes('/api/v1/employer/demo-worker-qr'),
-    'Must target employer demo worker QR endpoint for employer verifiers'
-  );
-  assert(
-    qrUploaderSrc.includes('/api/v1/worker/presentation/demo-qr'),
-    'Must provide fallback to public worker demo QR presentation endpoint'
-  );
-});
+const employerPortalPath = path.join(SRC_DIR, 'components', 'employer', 'EmployerPortal.jsx');
+const employerPortalSrc = fs.readFileSync(employerPortalPath, 'utf-8');
+const governmentPortalPath = path.join(SRC_DIR, 'components', 'government', 'GovernmentPortal.jsx');
+const governmentPortalSrc = fs.readFileSync(governmentPortalPath, 'utf-8');
 
-await runTest('QRImageUploader implements Data URI to Blob and File conversion', () => {
+await runTest('QRImageUploader removes 1-click simulate scan options while retaining drag-and-drop and file upload', () => {
   assert(
-    qrUploaderSrc.includes('await fetch(data.qr_base64_data_uri)'),
-    'Must convert qr_base64_data_uri via browser fetch'
+    !qrUploaderSrc.includes('1-Click Simulate Scan') &&
+    !qrUploaderSrc.includes('Simulate Fresh Worker QR') &&
+    !qrUploaderSrc.includes('Zero-Camera Demonstration Mode') &&
+    !qrUploaderSrc.includes('handleSimulateScan') &&
+    !qrUploaderSrc.includes('demo-worker-qr') &&
+    !qrUploaderSrc.includes('/worker/presentation/demo-qr'),
+    'QRImageUploader must not contain 1-click simulate scan buttons or demo QR simulation calls'
   );
   assert(
-    qrUploaderSrc.includes('await blobRes.blob()'),
-    'Must extract Blob from fetch response'
+    !employerPortalSrc.includes('1-click simulation') &&
+    !governmentPortalSrc.includes('simulate verification'),
+    'EmployerPortal and GovernmentPortal must not advertise 1-click simulate scan'
   );
   assert(
-    qrUploaderSrc.includes('new File([blob], fileName'),
-    'Must construct a native browser File object'
-  );
-  assert(
-    qrUploaderSrc.includes('onVerify(simulatedFile)'),
-    'Must immediately trigger verification pipeline on simulated File'
-  );
-});
-
-await runTest('QRImageUploader renders zero-camera simulation trigger buttons and notices', () => {
-  assert(
-    qrUploaderSrc.includes('1-Click Simulate Scan from Worker Preset'),
-    'Must render 1-click simulate scan button'
-  );
-  assert(
-    qrUploaderSrc.includes('Simulate Fresh Worker QR'),
-    'Must render refresh simulation button'
-  );
-  assert(
-    qrUploaderSrc.includes('Zero-Camera Demonstration Mode'),
-    'Must render zero-camera guidance card'
+    qrUploaderSrc.includes('onDragEnter={handleDrag}') &&
+    qrUploaderSrc.includes('onDragOver={handleDrag}') &&
+    qrUploaderSrc.includes('onDrop={handleDrop}') &&
+    qrUploaderSrc.includes('type="file"') &&
+    qrUploaderSrc.includes('onVerify(selectedFile)'),
+    'QRImageUploader must preserve drag-and-drop and file QR upload verification'
   );
 });
 

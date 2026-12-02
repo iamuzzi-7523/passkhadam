@@ -43,7 +43,10 @@ from app.models.schemas import (
     PaginatedEnvelope,
     ResendActivationRequest,
     ResendActivationResponse,
-    GovernanceAuditLogResponse
+    GovernanceAuditLogResponse,
+    append_clarification_history,
+    serialize_category_request,
+    serialize_organization_response
 )
 from app.services.blockchain_service import blockchain_service
 from app.core.config import settings
@@ -322,7 +325,7 @@ def query_organizations_base(
     date_to: Optional[datetime] = None,
     limit: Optional[int] = 50,
     offset: Optional[int] = 0
-) -> Tuple[List[DBEmployerOrganization], int]:
+) -> Tuple[List[OrganizationResponse], int]:
     query = db.query(DBEmployerOrganization)
     if status and status.upper().strip() != "ALL":
         st_clean = status.upper().strip()
@@ -342,6 +345,7 @@ def query_organizations_base(
             (func.lower(func.coalesce(DBEmployerOrganization.contact_person, "")).like(s)) |
             (func.lower(func.coalesce(DBEmployerOrganization.official_phone, "")).like(s)) |
             (func.lower(func.coalesce(DBEmployerOrganization.phone, "")).like(s)) |
+            (func.lower(func.coalesce(DBEmployerOrganization.contact_phone, "")).like(s)) |
             (func.lower(func.coalesce(DBEmployerOrganization.business_type, "")).like(s))
         )
 
@@ -359,7 +363,7 @@ def query_organizations_base(
     eff_limit = max(0, limit) if limit is not None else 50
     eff_offset = max(0, offset) if offset is not None else 0
     items = query.offset(eff_offset).limit(eff_limit).all()
-    return items, total_count
+    return [serialize_organization_response(o) for o in items], total_count
 
 
 @router.get("/organizations", response_model=Union[PaginatedOrganizationResponse, List[OrganizationResponse]])
@@ -459,6 +463,18 @@ def list_pending_organizations(
             offset=offset
         )
         return items
+
+
+@router.get("/organizations/{org_id}", response_model=OrganizationResponse)
+def get_organization_detail(
+    org_id: int,
+    current_user: DBUser = Depends(require_admin),
+    db: Session = Depends(get_db)
+):
+    org = db.query(DBEmployerOrganization).filter(DBEmployerOrganization.id == org_id).first()
+    if not org:
+        raise HTTPException(status_code=404, detail="Organization not found")
+    return serialize_organization_response(org)
 
 
 @router.post("/organizations/{org_id}/review")
@@ -610,13 +626,7 @@ def review_organization(
 
     return {
         "message": f"Organization '{org.name}' transitioned to {org.status}",
-        "organization": {
-            "id": org.id,
-            "name": org.name,
-            "status": org.status,
-            "org_address": org.org_address,
-            "registration_ref_number": org.registration_ref_number
-        },
+        "organization": serialize_organization_response(org).model_dump(),
         "activation_link": activation_link,
         "raw_token": raw_token,
         "delivery_status": delivery_status,
@@ -766,6 +776,9 @@ def query_category_requests_base(
             (func.lower(func.coalesce(DBCategoryAuthorizationRequest.skill_level, "")).like(s)) |
             (func.lower(func.coalesce(DBCategoryAuthorizationRequest.nature_of_employment, "")).like(s)) |
             (func.lower(func.coalesce(DBCategoryAuthorizationRequest.status, "")).like(s)) |
+            (func.lower(func.coalesce(DBCategoryAuthorizationRequest.requested_information, "")).like(s)) |
+            (func.lower(func.coalesce(DBCategoryAuthorizationRequest.employer_response, "")).like(s)) |
+            (func.lower(func.coalesce(DBCategoryAuthorizationRequest.review_reason, "")).like(s)) |
             (cast(DBCategoryAuthorizationRequest.request_version, String).like(s))
         )
 
@@ -784,26 +797,7 @@ def query_category_requests_base(
     eff_offset = max(0, offset) if offset is not None else 0
     rows = query.offset(eff_offset).limit(eff_limit).all()
 
-    items = [
-        CategoryAuthorizationRequestResponse(
-            id=r.id,
-            organization_id=r.organization_id,
-            organization_name=r.organization.name if r.organization else None,
-            registration_ref_number=r.organization.registration_ref_number if r.organization else None,
-            category=r.category,
-            skill_level=r.skill_level,
-            nature_of_employment=r.nature_of_employment,
-            status=r.status,
-            is_active_scope=bool(r.is_active_scope),
-            request_version=r.request_version,
-            reason=r.reason,
-            review_reason=r.review_reason,
-            requested_information=r.requested_information,
-            submitted_at=r.submitted_at,
-            reviewed_at=r.reviewed_at
-        )
-        for r in rows
-    ]
+    items = [serialize_category_request(r) for r in rows]
     return items, total_count
 
 
@@ -969,11 +963,14 @@ def review_category_request(
     if action not in valid_actions:
         raise HTTPException(status_code=400, detail=f"Invalid action '{raw_action}'. Must be one of {valid_actions}")
 
-    if action in ["REJECT", "REQUEST_MORE_INFO", "SUSPEND", "DISCONTINUE"] and not (req.reason or req.requested_information):
+    if action in ["REJECT", "REQUEST_MORE_INFO", "SUSPEND", "DISCONTINUE"] and not (
+        (req.reason and req.reason.strip()) or (req.requested_information and req.requested_information.strip())
+    ):
         raise HTTPException(status_code=400, detail=f"Reason or requested information is mandatory for {action}")
 
     previous_state = cat_req.status
     target_addr = org.org_address or f"0x{org.id:040x}"
+    actor_label = current_user.full_name or current_user.email
 
     if action == "APPROVE":
         if org.status not in ["APPROVED", "ACTIVE"]:
@@ -1000,32 +997,66 @@ def review_category_request(
 
         cat_req.status = "APPROVED"
         cat_req.is_active_scope = True
-        cat_req.reviewed_by = current_user.id
+        if req.reason and req.reason.strip():
+            cat_req.review_reason = req.reason.strip()
+        cat_req.reviewed_by = str(current_user.id)
         cat_req.reviewed_at = datetime.utcnow()
+        append_clarification_history(
+            cat_req=cat_req,
+            role="ADMIN",
+            action="APPROVE",
+            message=(req.reason or "").strip() or "Approved for active employment scope",
+            actor=actor_label
+        )
 
         # Sync EVM
         blockchain_service.authorize_category(target_addr, cat_req.category)
 
     elif action == "REJECT":
+        clean_reason = (req.reason or req.requested_information or "").strip()
         cat_req.status = "REJECTED"
         cat_req.is_active_scope = False
-        cat_req.review_reason = req.reason
-        cat_req.reviewed_by = current_user.id
+        cat_req.review_reason = clean_reason
+        cat_req.reviewed_by = str(current_user.id)
         cat_req.reviewed_at = datetime.utcnow()
+        append_clarification_history(
+            cat_req=cat_req,
+            role="ADMIN",
+            action="REJECT",
+            message=clean_reason,
+            actor=actor_label
+        )
 
     elif action == "REQUEST_MORE_INFO":
+        prompt_msg = (req.requested_information or req.reason or "").strip()
         cat_req.status = "MORE_INFO_REQUIRED"
         cat_req.is_active_scope = False
-        cat_req.requested_information = req.requested_information or req.reason
-        cat_req.reviewed_by = current_user.id
+        cat_req.requested_information = prompt_msg
+        cat_req.review_reason = prompt_msg
+        cat_req.reviewed_by = str(current_user.id)
         cat_req.reviewed_at = datetime.utcnow()
+        append_clarification_history(
+            cat_req=cat_req,
+            role="ADMIN",
+            action="REQUEST_MORE_INFO",
+            message=prompt_msg,
+            actor=actor_label
+        )
 
     elif action == "SUSPEND":
+        clean_reason = (req.reason or req.requested_information or "").strip()
         cat_req.status = "SUSPENDED"
         cat_req.is_active_scope = False
-        cat_req.review_reason = req.reason
-        cat_req.reviewed_by = current_user.id
+        cat_req.review_reason = clean_reason
+        cat_req.reviewed_by = str(current_user.id)
         cat_req.reviewed_at = datetime.utcnow()
+        append_clarification_history(
+            cat_req=cat_req,
+            role="ADMIN",
+            action="SUSPEND",
+            message=clean_reason,
+            actor=actor_label
+        )
 
         try:
             blockchain_service.revoke_category(target_addr, cat_req.category)
@@ -1034,11 +1065,19 @@ def review_category_request(
         # Decoupling Invariant: org.verification_status and org.status are strictly preserved
 
     elif action == "DISCONTINUE":
+        clean_reason = (req.reason or req.requested_information or "").strip()
         cat_req.status = "DISCONTINUED"
         cat_req.is_active_scope = False
-        cat_req.review_reason = req.reason
-        cat_req.reviewed_by = current_user.id
+        cat_req.review_reason = clean_reason
+        cat_req.reviewed_by = str(current_user.id)
         cat_req.reviewed_at = datetime.utcnow()
+        append_clarification_history(
+            cat_req=cat_req,
+            role="ADMIN",
+            action="DISCONTINUE",
+            message=clean_reason,
+            actor=actor_label
+        )
 
         try:
             blockchain_service.revoke_category(target_addr, cat_req.category)
@@ -1054,29 +1093,13 @@ def review_category_request(
         target_id=str(cat_req.id),
         previous_state=previous_state,
         new_state=cat_req.status,
-        reason=req.reason or req.requested_information
+        reason=(req.reason or req.requested_information or "").strip() or None
     )
 
     db.commit()
     db.refresh(cat_req)
 
-    return CategoryAuthorizationRequestResponse(
-        id=cat_req.id,
-        organization_id=cat_req.organization_id,
-        organization_name=org.name,
-        registration_ref_number=org.registration_ref_number,
-        category=cat_req.category,
-        skill_level=cat_req.skill_level,
-        nature_of_employment=cat_req.nature_of_employment,
-        status=cat_req.status,
-        is_active_scope=bool(cat_req.is_active_scope),
-        request_version=cat_req.request_version,
-        reason=cat_req.reason,
-        review_reason=cat_req.review_reason,
-        requested_information=cat_req.requested_information,
-        submitted_at=cat_req.submitted_at,
-        reviewed_at=cat_req.reviewed_at
-    )
+    return serialize_category_request(cat_req, org=org)
 
 
 @router.post("/category-requests/{req_id}/discontinue")
@@ -1101,7 +1124,7 @@ def discontinue_category(
     cat_req.status = "DISCONTINUED"
     cat_req.is_active_scope = False
     cat_req.review_reason = req.reason
-    cat_req.reviewed_by = current_user.id
+    cat_req.reviewed_by = str(current_user.id)
     cat_req.reviewed_at = datetime.utcnow()
 
     # Sync EVM: revokeCategory on-chain. Parent org remains ACTIVE, other categories unaffected.
@@ -1592,19 +1615,33 @@ def update_officer_status(
 
     previous_state = off.status
     off.status = new_st
+    off.updated_at = datetime.utcnow()
     if new_st in ["SUSPENDED", "DISABLED"]:
-        off.suspension_reason = req.reason
+        off.suspension_reason = req.reason.strip()
     else:
         off.suspension_reason = None
 
-    # Sync linked DBUser
+    # Sync linked DBUser by user_id with official_email fallback
+    linked_users: List[DBUser] = []
     if off.user_id:
-        user = db.query(DBUser).filter(DBUser.id == off.user_id).first()
-        if user:
-            user.status = new_st
+        u_by_id = db.query(DBUser).filter(DBUser.id == off.user_id).first()
+        if u_by_id:
+            linked_users.append(u_by_id)
+    if off.official_email:
+        u_by_email = db.query(DBUser).filter(
+            func.lower(DBUser.email) == off.official_email.strip().lower()
+        ).first()
+        if u_by_email and all(u.id != u_by_email.id for u in linked_users):
+            linked_users.append(u_by_email)
+            if not off.user_id:
+                off.user_id = u_by_email.id
+    for user in linked_users:
+        user.status = new_st
 
     if off.wallet_address and off.wallet_address in blockchain_service.organizations:
-        blockchain_service.organizations[off.wallet_address]["status"] = "SUSPENDED" if new_st == "SUSPENDED" else "APPROVED"
+        blockchain_service.organizations[off.wallet_address]["status"] = (
+            "SUSPENDED" if new_st in ["SUSPENDED", "DISABLED", "INACTIVE"] else "APPROVED"
+        )
 
     log_governance_audit(
         db=db,
@@ -1650,6 +1687,24 @@ def update_officer_status(
         suspension_reason=off.suspension_reason,
         created_at=off.created_at,
         last_login_at=off.last_login_at
+    )
+
+
+@router.post("/government-officers/{officer_id}/suspend", response_model=GovernmentOfficerResponse)
+def suspend_government_officer(
+    officer_id: int,
+    payload: Optional[Dict[str, Any]] = None,
+    current_user: DBUser = Depends(require_admin),
+    db: Session = Depends(get_db)
+):
+    body = payload or {}
+    reason = body.get("reason") or body.get("suspension_reason")
+    status_req = GovernmentOfficerStatusUpdate(status="SUSPENDED", reason=reason)
+    return update_officer_status(
+        officer_id=officer_id,
+        req=status_req,
+        current_user=current_user,
+        db=db
     )
 
 

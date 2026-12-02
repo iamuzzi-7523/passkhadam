@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { 
   Building2, CheckCircle2, AlertCircle, PlusCircle, UserCheck, 
   Briefcase, FileCheck, RefreshCw, ShieldCheck, Lock, ExternalLink, UserX, Tag, AlertTriangle, Award,
@@ -7,7 +7,7 @@ import {
 import QRImageUploader from '../common/QRImageUploader';
 import VerificationStepper from '../common/VerificationStepper';
 import { useAuth } from '../../context/AuthContext';
-import { apiFetch } from '../../utils/api';
+import { apiFetch, extractErrorMessage, parseJsonResponse } from '../../utils/api';
 
 export default function EmployerPortal({ currentLang = 'en' }) {
   const { currentUser } = useAuth();
@@ -25,6 +25,8 @@ export default function EmployerPortal({ currentLang = 'en' }) {
   const [credSkills, setCredSkills] = useState("");
   const [issuingCred, setIssuingCred] = useState(false);
   const [credError, setCredError] = useState("");
+  const [credSuccessMsg, setCredSuccessMsg] = useState("");
+  const credAbortRef = useRef(null);
   const [selectedCategory, setSelectedCategory] = useState("");
   const [selectedLevel, setSelectedLevel] = useState("Skilled");
   const [selectedNature, setSelectedNature] = useState("Contract");
@@ -33,6 +35,11 @@ export default function EmployerPortal({ currentLang = 'en' }) {
   const [catRequest, setCatRequest] = useState("Heavy Machinery Operator");
   const [catReason, setCatReason] = useState("Expanding into excavation work");
   const [actionMsg, setActionMsg] = useState("");
+  const [showMoreInfoModal, setShowMoreInfoModal] = useState(false);
+  const [selectedCatReqForInfo, setSelectedCatReqForInfo] = useState(null);
+  const [moreInfoResponse, setMoreInfoResponse] = useState("");
+  const [moreInfoError, setMoreInfoError] = useState("");
+  const [submittingMoreInfo, setSubmittingMoreInfo] = useState(false);
 
   // Milestone 4 / Feature 14: Dismissal & Conclusion Modal State
   const [showDismissConfirmModal, setShowDismissConfirmModal] = useState(false);
@@ -114,11 +121,20 @@ export default function EmployerPortal({ currentLang = 'en' }) {
     fetchEmployerData();
   }, [currentUser]);
 
+  useEffect(() => {
+    return () => {
+      if (credAbortRef.current) {
+        credAbortRef.current.abort();
+      }
+    };
+  }, []);
+
   const handleVerifyQR = async (file) => {
     setIsVerifying(true);
     setVerificationError("");
     setVerifiedResult(null);
     setActionMsg("");
+    setCredSuccessMsg("");
 
     const formData = new FormData();
     formData.append("file", file);
@@ -174,39 +190,114 @@ export default function EmployerPortal({ currentLang = 'en' }) {
     }
   };
 
+  const openCredModal = () => {
+    if (credAbortRef.current) {
+      credAbortRef.current.abort();
+      credAbortRef.current = null;
+    }
+    setIssuingCred(false);
+    setCredError("");
+    setShowCredModal(true);
+  };
+
+  const closeCredModal = () => {
+    if (credAbortRef.current) {
+      credAbortRef.current.abort();
+      credAbortRef.current = null;
+    }
+    setIssuingCred(false);
+    setCredError("");
+    setShowCredModal(false);
+  };
+
   const handleIssueCredential = async (e) => {
     e.preventDefault();
-    if (!verifiedResult) return;
-    setIssuingCred(true);
-    setActionMsg("");
-    setCredError("");
+    if (issuingCred || !verifiedResult) return;
+
+    const trimmedTitle = credTitle.trim();
+    if (!trimmedTitle) {
+      setCredError("Credential title is required.");
+      return;
+    }
 
     const targetWorkerDid = verifiedResult.worker_did || verifiedResult.data?.worker_did || verifiedResult.did;
     if (!targetWorkerDid) {
       setCredError("Worker DID could not be determined from the scanned verification record");
-      setIssuingCred(false);
       return;
     }
 
+    if (credAbortRef.current) {
+      credAbortRef.current.abort();
+    }
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    credAbortRef.current = controller;
+
+    setIssuingCred(true);
+    setActionMsg("");
+    setCredError("");
+    setCredSuccessMsg("");
+
     try {
+      const parsedSkills = credSkills
+        ? credSkills.split(',').map(s => s.trim()).filter(Boolean)
+        : [];
       const res = await apiFetch("/api/v1/employer/credentials/issue", {
         method: "POST",
+        timeoutMs: 25000,
+        ...(controller ? { signal: controller.signal } : {}),
         body: {
           worker_did: targetWorkerDid,
-          title: credTitle,
+          title: trimmedTitle,
           credential_type: credType,
-          skills: credSkills ? credSkills.split(',').map(s => s.trim()).filter(Boolean) : [credTitle],
+          skills: parsedSkills.length > 0 ? parsedSkills : [trimmedTitle],
           valid_days: 365
         }
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.detail || "Failed to issue credential");
-      setActionMsg(`Verifiable Credential "${data.title}" successfully issued and anchored to worker wallet!`);
+      const data = await parseJsonResponse(res);
+      if (!res.ok) {
+        throw new Error(extractErrorMessage(data?.detail, data?.message || `Failed to issue credential (HTTP ${res.status})`));
+      }
+      const issuedTitle = data?.title || trimmedTitle;
+      const successText = `Verifiable Credential "${issuedTitle}" successfully issued and anchored to worker wallet!`;
+
+      setVerifiedResult((prev) => {
+        if (!prev) return prev;
+        const prevData = prev.data || {};
+        const prevCerts = Array.isArray(prevData.verified_certifications) ? prevData.verified_certifications : [];
+        return {
+          ...prev,
+          data: {
+            ...prevData,
+            verified_certifications: [
+              ...prevCerts,
+              {
+                id: data?.id || `cred-emp-${Date.now()}`,
+                type: data?.type || credType,
+                title: issuedTitle,
+                status: data?.status || 'VALID',
+                issuer: data?.issuer || employerInfo?.name || 'Approved Employer',
+                issuer_role: data?.issuer_role || 'EMPLOYER',
+                skills: data?.skills || (parsedSkills.length > 0 ? parsedSkills : [trimmedTitle])
+              }
+            ]
+          }
+        };
+      });
+
+      setActionMsg(successText);
+      setCredSuccessMsg(successText);
       setShowCredModal(false);
       setCredSkills("");
-    } catch (e) {
-      setCredError(e.message || "Failed to issue credential");
+      setCredError("");
+    } catch (err) {
+      if (err?.name === 'AbortError') {
+        return;
+      }
+      setCredError(err?.message || "Failed to issue credential");
     } finally {
+      if (credAbortRef.current === controller) {
+        credAbortRef.current = null;
+      }
       setIssuingCred(false);
     }
   };
@@ -294,13 +385,69 @@ export default function EmployerPortal({ currentLang = 'en' }) {
         method: "POST",
         body: { category: catRequest, reason: catReason }
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.detail);
+      const data = await parseJsonResponse(res);
+      if (!res.ok) throw new Error(extractErrorMessage(data?.detail, "Failed to submit category request"));
       setActionMsg(data.message);
       setShowCategoryModal(false);
       await fetchEmployerData();
     } catch (e) {
       alert(e.message);
+    }
+  };
+
+  const handleOpenMoreInfoModal = (req) => {
+    setSelectedCatReqForInfo(req);
+    setMoreInfoResponse(req?.employer_response || "");
+    setMoreInfoError("");
+    setSubmittingMoreInfo(false);
+    setShowMoreInfoModal(true);
+  };
+
+  const handleCloseMoreInfoModal = () => {
+    setShowMoreInfoModal(false);
+    setSelectedCatReqForInfo(null);
+    setMoreInfoResponse("");
+    setMoreInfoError("");
+    setSubmittingMoreInfo(false);
+  };
+
+  const handleSubmitMoreInfo = async (e) => {
+    e.preventDefault();
+    if (submittingMoreInfo || !selectedCatReqForInfo) return;
+
+    const trimmed = moreInfoResponse.trim();
+    if (!trimmed) {
+      setMoreInfoError("Please enter updated clarification or details for Admin review.");
+      return;
+    }
+
+    setSubmittingMoreInfo(true);
+    setMoreInfoError("");
+    setActionMsg("");
+
+    try {
+      const res = await apiFetch(`/api/v1/employer/categories/${selectedCatReqForInfo.id}/respond`, {
+        method: "POST",
+        timeoutMs: 25000,
+        body: {
+          employer_response: trimmed
+        }
+      });
+      const data = await parseJsonResponse(res);
+      if (!res.ok) {
+        throw new Error(extractErrorMessage(data?.detail, data?.message || `Failed to submit clarification (HTTP ${res.status})`));
+      }
+
+      setCategoryRequests(prev => prev.map(item => (
+        item.id === selectedCatReqForInfo.id ? { ...item, ...data } : item
+      )));
+      setActionMsg(`Updated clarification for "${data.category || selectedCatReqForInfo.category}" submitted. Request moved back to ${data.status || 'PENDING_REVIEW'} for Admin re-review.`);
+      handleCloseMoreInfoModal();
+      await fetchEmployerData();
+    } catch (err) {
+      setMoreInfoError(err.message || "Failed to submit clarification");
+    } finally {
+      setSubmittingMoreInfo(false);
     }
   };
 
@@ -463,6 +610,15 @@ export default function EmployerPortal({ currentLang = 'en' }) {
           </span>
         </div>
 
+        {categoryRequests.some(r => ['MORE_INFO_REQUIRED', 'REQUEST_MORE_INFO', 'MORE_INFO'].includes((r.status || '').toUpperCase())) && (
+          <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-200 text-xs flex items-start gap-2">
+            <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+            <div>
+              <strong className="text-amber-300">Action Required:</strong> Platform Admin requested additional information on one or more category requests below. Review the Admin prompt and submit updated clarification to move the request back into Admin review.
+            </div>
+          </div>
+        )}
+
         {categoryRequests.length === 0 ? (
           <p className="text-xs text-slate-500 italic">No category scope requests on record.</p>
         ) : (
@@ -476,38 +632,83 @@ export default function EmployerPortal({ currentLang = 'en' }) {
                   <th className="py-2.5 px-3">Version</th>
                   <th className="py-2.5 px-3">Scope Standing</th>
                   <th className="py-2.5 px-3">Review Status</th>
+                  <th className="py-2.5 px-3">Admin Notes &amp; Clarification</th>
+                  <th className="py-2.5 px-3 text-right">Action</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800/60 font-mono text-[11px]">
-                {categoryRequests.map((req) => (
-                  <tr key={req.id} className="hover:bg-slate-800/30 transition">
-                    <td className="py-2.5 px-3 font-semibold text-white font-sans">{req.category}</td>
-                    <td className="py-2.5 px-3 text-slate-300">{req.skill_level || 'Skilled'}</td>
-                    <td className="py-2.5 px-3 text-slate-300">{req.nature_of_employment || 'Contract'}</td>
-                    <td className="py-2.5 px-3 text-blue-400">v{req.request_version || 1}</td>
-                    <td className="py-2.5 px-3">
-                      {req.is_active_scope ? (
-                        <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">
-                          ACTIVE SCOPE
+                {categoryRequests.map((req) => {
+                  const normCatStatus = (req.status || '').toUpperCase();
+                  const needsMoreInfo = ['MORE_INFO_REQUIRED', 'REQUEST_MORE_INFO', 'MORE_INFO'].includes(normCatStatus);
+                  const adminPrompt = req.requested_information || req.review_reason;
+                  return (
+                    <tr key={req.id} className={`hover:bg-slate-800/30 transition ${needsMoreInfo ? 'bg-amber-950/15' : ''}`}>
+                      <td className="py-2.5 px-3 font-semibold text-white font-sans">{req.category}</td>
+                      <td className="py-2.5 px-3 text-slate-300">{req.skill_level || 'Skilled'}</td>
+                      <td className="py-2.5 px-3 text-slate-300">{req.nature_of_employment || 'Contract'}</td>
+                      <td className="py-2.5 px-3 text-blue-400">v{req.request_version || 1}</td>
+                      <td className="py-2.5 px-3">
+                        {req.is_active_scope ? (
+                          <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">
+                            ACTIVE SCOPE
+                          </span>
+                        ) : (
+                          <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-slate-800 text-slate-400 border border-slate-700">
+                            INACTIVE
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-2.5 px-3">
+                        <span className={`px-2 py-0.5 rounded-full text-[10px] font-semibold whitespace-nowrap ${
+                          normCatStatus === 'APPROVED' ? 'bg-emerald-500/15 text-emerald-400 border border-emerald-500/30' :
+                          ['PENDING', 'PENDING_REVIEW'].includes(normCatStatus) ? 'bg-blue-500/15 text-blue-300 border border-blue-500/30' :
+                          needsMoreInfo ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40' :
+                          normCatStatus === 'DISCONTINUED' ? 'bg-purple-500/15 text-purple-300 border border-purple-500/30' :
+                          normCatStatus === 'SUSPENDED' ? 'bg-yellow-500/15 text-yellow-300 border border-yellow-500/30' :
+                          'bg-rose-500/15 text-rose-400 border border-rose-500/30'
+                        }`}>
+                          {normCatStatus.replace(/_/g, ' ')}
                         </span>
-                      ) : (
-                        <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-slate-800 text-slate-400 border border-slate-700">
-                          INACTIVE
-                        </span>
-                      )}
-                    </td>
-                    <td className="py-2.5 px-3">
-                      <span className={`px-2 py-0.5 rounded-full text-[10px] font-semibold ${
-                        req.status === 'APPROVED' ? 'bg-emerald-500/15 text-emerald-400 border border-emerald-500/30' :
-                        req.status === 'PENDING' ? 'bg-amber-500/15 text-amber-300 border border-amber-500/30' :
-                        req.status === 'DISCONTINUED' ? 'bg-purple-500/15 text-purple-300 border border-purple-500/30' :
-                        'bg-rose-500/15 text-rose-400 border border-rose-500/30'
-                      }`}>
-                        {req.status}
-                      </span>
-                    </td>
-                  </tr>
-                ))}
+                      </td>
+                      <td className="py-2.5 px-3 font-sans text-xs max-w-xs space-y-1.5">
+                        {adminPrompt && (
+                          <div className={`p-2 rounded-lg border text-[11px] ${
+                            needsMoreInfo
+                              ? 'bg-amber-500/10 border-amber-500/30 text-amber-200'
+                              : 'bg-slate-950/70 border-slate-800 text-slate-300'
+                          }`}>
+                            <span className="font-semibold text-amber-300 block text-[10px] uppercase">Admin Prompt:</span>
+                            <span className="break-words">{adminPrompt}</span>
+                          </div>
+                        )}
+                        {req.employer_response && (
+                          <div className="p-2 rounded-lg bg-cyan-500/10 border border-cyan-500/30 text-cyan-200 text-[11px]">
+                            <span className="font-semibold text-cyan-300 block text-[10px] uppercase">Submitted Clarification:</span>
+                            <span className="break-words">{req.employer_response}</span>
+                          </div>
+                        )}
+                        {!adminPrompt && !req.employer_response && (
+                          <span className="text-slate-400 text-[11px] break-words">
+                            {req.reason || 'Submitted for Admin evaluation'}
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-sans">
+                        {needsMoreInfo ? (
+                          <button
+                            type="button"
+                            onClick={() => handleOpenMoreInfoModal(req)}
+                            className="px-3 py-1.5 bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-lg font-bold text-[11px] transition shadow-sm whitespace-nowrap"
+                          >
+                            Provide More Info
+                          </button>
+                        ) : (
+                          <span className="text-[10px] text-slate-500">—</span>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -548,7 +749,7 @@ export default function EmployerPortal({ currentLang = 'en' }) {
           <div className="p-2.5 rounded-xl bg-slate-950/60 border border-slate-800 space-y-1">
             <span className="font-semibold text-blue-300 block">1. No Camera Hardware Required</span>
             <p className="text-slate-400 leading-relaxed">
-              Upload worker QR images (PNG) or use the 1-click simulation button below to verify credentials without physical webcams.
+              Drag &amp; drop or upload worker QR presentation images (PNG, JPG, WebP) below to verify credentials without physical webcams.
             </p>
           </div>
           <div className="p-2.5 rounded-xl bg-slate-950/60 border border-slate-800 space-y-1">
@@ -671,16 +872,25 @@ export default function EmployerPortal({ currentLang = 'en' }) {
             </div>
           </div>
 
+          {credSuccessMsg && (
+            <div className="p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 text-xs flex items-center gap-2">
+              <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+              <span>{credSuccessMsg}</span>
+            </div>
+          )}
+
           {/* Action CTAs */}
           <div className="pt-2 flex justify-end gap-3 flex-wrap">
             <button
-              onClick={() => setShowCredModal(true)}
+              type="button"
+              onClick={openCredModal}
               className="py-2.5 px-5 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl font-bold text-xs shadow-lg transition-all flex items-center gap-2"
             >
               <Award className="w-4 h-4" />
               <span>Issue Trade / Experience Credential</span>
             </button>
             <button
+              type="button"
               onClick={() => setShowOfferModal(true)}
               className="py-2.5 px-6 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl font-bold text-xs shadow-lg shadow-emerald-600/30 transition-all flex items-center gap-2"
             >
@@ -821,7 +1031,7 @@ export default function EmployerPortal({ currentLang = 'en' }) {
           <div className="text-center py-8 text-slate-500 text-xs space-y-2">
             <Briefcase className="w-8 h-8 mx-auto text-slate-600" />
             <p className="font-medium text-slate-400">No employment contracts created yet.</p>
-            <p className="text-[11px] text-slate-600">Verify a worker QR code above using zero-camera simulation to offer on-chain employment.</p>
+            <p className="text-[11px] text-slate-600">Upload and verify a worker QR presentation image above to offer on-chain employment.</p>
           </div>
         ) : filteredEmployments.length === 0 ? (
           <div className="text-center py-8 text-slate-400 text-xs space-y-2.5 bg-slate-950/40 rounded-xl border border-slate-800">
@@ -1012,7 +1222,7 @@ export default function EmployerPortal({ currentLang = 'en' }) {
                 <Award className="w-5 h-5 text-indigo-400" />
                 <h3 className="font-bold text-white text-base">Issue Trade / Experience Credential</h3>
               </div>
-              <button onClick={() => setShowCredModal(false)} className="text-slate-400 hover:text-white">✕</button>
+              <button type="button" onClick={closeCredModal} className="text-slate-400 hover:text-white">✕</button>
             </div>
 
             <form onSubmit={handleIssueCredential} className="space-y-3">
@@ -1062,18 +1272,18 @@ export default function EmployerPortal({ currentLang = 'en' }) {
               <div className="pt-2 flex justify-end gap-2">
                 <button
                   type="button"
-                  onClick={() => setShowCredModal(false)}
-                  className="px-4 py-2 bg-slate-800 text-slate-300 rounded-xl font-medium"
+                  onClick={closeCredModal}
+                  className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-xl font-medium"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
                   disabled={issuingCred}
-                  className="px-5 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl font-bold flex items-center gap-1.5"
+                  className="px-5 py-2 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-60 disabled:cursor-not-allowed text-white rounded-xl font-bold flex items-center gap-1.5"
                 >
                   {issuingCred ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Award className="w-4 h-4" />}
-                  <span>Issue to Worker Wallet</span>
+                  <span>{issuingCred ? 'Issuing Credential...' : 'Issue to Worker Wallet'}</span>
                 </button>
               </div>
             </form>
@@ -1127,6 +1337,98 @@ export default function EmployerPortal({ currentLang = 'en' }) {
                   className="px-5 py-2 bg-blue-600 hover:bg-blue-500 text-white rounded-xl font-bold"
                 >
                   Submit Request to Admin
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Provide More Information Modal (Category Clarification Roundtrip) */}
+      {showMoreInfoModal && selectedCatReqForInfo && (
+        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-slate-900 border border-amber-500/40 rounded-2xl max-w-lg w-full p-6 shadow-2xl space-y-4 text-xs my-8">
+            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+              <div className="flex items-center gap-2">
+                <AlertTriangle className="w-5 h-5 text-amber-400" />
+                <div>
+                  <h3 className="font-bold text-white text-base">Submit Requested Category Clarification</h3>
+                  <p className="text-[11px] text-slate-400">
+                    {selectedCatReqForInfo.category} • {selectedCatReqForInfo.skill_level || 'Skilled'} • v{selectedCatReqForInfo.request_version || 1}
+                  </p>
+                </div>
+              </div>
+              <button type="button" onClick={handleCloseMoreInfoModal} className="text-slate-400 hover:text-white">✕</button>
+            </div>
+
+            <form onSubmit={handleSubmitMoreInfo} className="space-y-3">
+              <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 space-y-1">
+                <span className="text-[10px] font-bold uppercase tracking-wider text-amber-300 block">
+                  Admin Requested Information
+                </span>
+                <p className="text-xs text-amber-100 leading-relaxed">
+                  {selectedCatReqForInfo.requested_information || selectedCatReqForInfo.review_reason || 'Please provide additional details supporting this category scope request.'}
+                </p>
+              </div>
+
+              {selectedCatReqForInfo.reason && (
+                <div className="p-2.5 rounded-xl bg-slate-950/70 border border-slate-800 space-y-0.5">
+                  <span className="text-[10px] uppercase text-slate-400 block">Original Rationale</span>
+                  <p className="text-slate-300 text-[11px]">{selectedCatReqForInfo.reason}</p>
+                </div>
+              )}
+
+              {Array.isArray(selectedCatReqForInfo.clarification_history) && selectedCatReqForInfo.clarification_history.length > 0 && (
+                <div className="p-2.5 rounded-xl bg-slate-950/70 border border-slate-800 space-y-1.5 max-h-32 overflow-y-auto">
+                  <span className="text-[10px] uppercase text-slate-400 block font-semibold">Clarification History</span>
+                  {selectedCatReqForInfo.clarification_history.map((entry, idx) => (
+                    <div key={idx} className="text-[11px] text-slate-300 border-l-2 border-slate-700 pl-2">
+                      <span className="font-semibold text-blue-300">{entry.role || 'SYSTEM'}</span>: {entry.message}
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <div>
+                <label className="block text-slate-300 font-semibold mb-1">
+                  Updated Information / Clarification for Admin *
+                </label>
+                <textarea
+                  value={moreInfoResponse}
+                  onChange={(e) => {
+                    setMoreInfoResponse(e.target.value);
+                    if (moreInfoError) setMoreInfoError("");
+                  }}
+                  rows={4}
+                  placeholder="Enter license numbers, safety certification details, site project references, or clarification requested by Admin..."
+                  className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded-xl text-white outline-none focus:border-amber-400"
+                  required
+                />
+              </div>
+
+              {moreInfoError && (
+                <div className="p-2.5 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-400 text-xs flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                  <span>{moreInfoError}</span>
+                </div>
+              )}
+
+              <div className="pt-2 flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={handleCloseMoreInfoModal}
+                  disabled={submittingMoreInfo}
+                  className="px-4 py-2 bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-300 rounded-xl font-medium"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={submittingMoreInfo}
+                  className="px-5 py-2 bg-amber-500 hover:bg-amber-400 disabled:opacity-60 text-slate-950 rounded-xl font-bold flex items-center gap-1.5"
+                >
+                  {submittingMoreInfo ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : null}
+                  <span>{submittingMoreInfo ? 'Submitting...' : 'Submit Clarification for Admin Review'}</span>
                 </button>
               </div>
             </form>

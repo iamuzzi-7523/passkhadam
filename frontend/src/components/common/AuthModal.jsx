@@ -25,6 +25,7 @@ export default function AuthModal({ isOpen, onClose, onRoleSelect, initialTab = 
   // Employer Org fields
   const [orgName, setOrgName] = useState('');
   const [orgRegNo, setOrgRegNo] = useState('');
+  const [orgRefNo, setOrgRefNo] = useState('');
   const [orgCategories, setOrgCategories] = useState('Mason, Electrician, Plumber');
 
   // Employer Activation fields
@@ -232,19 +233,43 @@ export default function AuthModal({ isOpen, onClose, onRoleSelect, initialTab = 
       effectiveCategory = cleanCustom;
     }
 
+    if (regRole === 'EMPLOYER') {
+      if (!orgName.trim()) {
+        setErrorMsg('Please enter your Company / Organization Name');
+        return;
+      }
+      if (!regName.trim()) {
+        setErrorMsg('Please enter the Contact Person Name');
+        return;
+      }
+      if (!regPhone.trim()) {
+        setErrorMsg('Please enter an Official Phone Number');
+        return;
+      }
+      if (!orgRegNo.trim() && !orgRefNo.trim()) {
+        setErrorMsg('Please enter your PAN / CIN / Registration Number or Registration Ref Number');
+        return;
+      }
+    }
+
+    const cleanOrgRegNo = orgRegNo.trim();
+    const cleanOrgRefNo = orgRefNo.trim();
+
     const payload = {
-      full_name: regName,
+      full_name: regName.trim(),
+      contact_person: regRole === 'EMPLOYER' ? regName.trim() : null,
       email: regEmail,
-      phone: regPhone,
+      phone: regPhone.trim(),
       password: regPassword,
       role: regRole,
       worker_category: regRole === 'WORKER' ? effectiveCategory : null,
       skills: regRole === 'WORKER' ? [effectiveCategory] : null,
       origin_state: regRole === 'WORKER' ? workerOriginState : null,
       current_state: regRole === 'WORKER' ? 'Karnataka' : null,
-      organization_name: regRole === 'EMPLOYER' ? orgName : null,
+      organization_name: regRole === 'EMPLOYER' ? orgName.trim() : null,
       organization_status: regRole === 'EMPLOYER' ? 'PENDING_REVIEW' : 'APPROVED',
-      registration_number: regRole === 'EMPLOYER' ? (orgRegNo || 'REG-' + Date.now()) : null,
+      registration_number: regRole === 'EMPLOYER' ? (cleanOrgRegNo || cleanOrgRefNo || 'REG-' + Date.now()) : null,
+      registration_ref_number: regRole === 'EMPLOYER' ? (cleanOrgRefNo || cleanOrgRegNo || 'REF-' + Date.now()) : null,
       categories_requested: regRole === 'EMPLOYER' ? (orgCategories ? orgCategories.split(',').map(s => s.trim()).filter(Boolean) : ['Mason', 'Electrician']) : null
     };
 
@@ -530,15 +555,42 @@ export default function AuthModal({ isOpen, onClose, onRoleSelect, initialTab = 
                     type="text"
                     required
                     placeholder={regRole === 'WORKER' ? 'Ramesh Kumar Verma' : 'Apex Infrastructure & Construction Ltd'}
-                    value={regName}
-                    onChange={(e) => {
-                      setRegName(e.target.value);
-                      if (regRole === 'EMPLOYER') setOrgName(e.target.value);
-                    }}
+                    value={regRole === 'WORKER' ? regName : orgName}
+                    onChange={(e) => regRole === 'WORKER' ? setRegName(e.target.value) : setOrgName(e.target.value)}
                     className="w-full pl-9 pr-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-sm text-slate-200 placeholder:text-slate-600 focus:outline-none focus:border-blue-500"
                   />
                 </div>
               </div>
+
+              {regRole === 'EMPLOYER' && (
+                <>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-400 mb-1">Contact Person Name</label>
+                    <input
+                      type="text"
+                      required
+                      placeholder="Vikram Malhotra"
+                      value={regName}
+                      onChange={(e) => setRegName(e.target.value)}
+                      className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-sm text-slate-200 placeholder:text-slate-600 focus:outline-none focus:border-blue-500"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-400 mb-1">Official Phone Number</label>
+                    <div className="relative">
+                      <Phone className="w-4 h-4 text-slate-500 absolute left-3 top-3" />
+                      <input
+                        type="tel"
+                        required
+                        placeholder="+91 98765 43210"
+                        value={regPhone}
+                        onChange={(e) => setRegPhone(e.target.value)}
+                        className="w-full pl-9 pr-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-sm text-slate-200 font-mono placeholder:text-slate-600 focus:outline-none focus:border-blue-500"
+                      />
+                    </div>
+                  </div>
+                </>
+              )}
 
               <div>
                 <label className="block text-xs font-medium text-slate-400 mb-1">Official Email Address</label>
@@ -889,22 +941,35 @@ export default function AuthModal({ isOpen, onClose, onRoleSelect, initialTab = 
                 <div className="p-3 rounded-xl bg-slate-950 border border-slate-800/80 space-y-2 text-xs">
                   <div className="flex items-center gap-1.5 text-indigo-400 font-semibold">
                     <Building2 className="w-3.5 h-3.5" />
-                    Corporate Onboarding & Scope
+                    Corporate Onboarding &amp; Scope
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-slate-400 mb-0.5">PAN / CIN / Registration Number</label>
+                    <input
+                      type="text"
+                      required
+                      placeholder="U45200MH2012PLC234567"
+                      value={orgRegNo}
+                      onChange={(e) => setOrgRegNo(e.target.value)}
+                      className="w-full px-3 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs text-slate-200 font-mono"
+                    />
                   </div>
                   <div>
                     <label className="block text-[11px] text-slate-400 mb-0.5">Registration Ref Number</label>
                     <input
                       type="text"
+                      required
                       placeholder="CIN-U45200MH2026PTC109876"
-                      value={orgRegNo}
-                      onChange={(e) => setOrgRegNo(e.target.value)}
-                      className="w-full px-3 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs text-slate-200"
+                      value={orgRefNo}
+                      onChange={(e) => setOrgRefNo(e.target.value)}
+                      className="w-full px-3 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs text-slate-200 font-mono"
                     />
                   </div>
                   <div>
                     <label className="block text-[11px] text-slate-400 mb-0.5">Requested Categories</label>
                     <input
                       type="text"
+                      placeholder="Mason, Electrician, Plumber"
                       value={orgCategories}
                       onChange={(e) => setOrgCategories(e.target.value)}
                       className="w-full px-3 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs text-slate-200"

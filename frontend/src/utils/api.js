@@ -83,11 +83,61 @@ export function getApiBaseSync() {
 }
 
 /**
+ * Safely extracts a human-readable error message from FastAPI error payloads.
+ *
+ * @param {any} detail
+ * @param {string} fallback
+ * @returns {string}
+ */
+export function extractErrorMessage(detail, fallback = 'Request failed') {
+  if (!detail) return fallback;
+  if (typeof detail === 'string') return detail;
+  if (Array.isArray(detail)) {
+    const msgs = detail
+      .map(d => (typeof d === 'string' ? d : d?.msg || `${d?.loc?.join('.') || 'field'}: invalid`))
+      .filter(Boolean);
+    return msgs.length ? msgs.join(', ') : fallback;
+  }
+  if (typeof detail === 'object') {
+    return detail.message || detail.msg || JSON.stringify(detail);
+  }
+  return String(detail);
+}
+
+/**
+ * Safely parses a Fetch Response body as JSON without throwing SyntaxError on HTML/empty errors.
+ *
+ * @param {Response} res
+ * @returns {Promise<any>}
+ */
+export async function parseJsonResponse(res) {
+  if (!res) return {};
+  if (typeof res.text === 'function') {
+    const text = await res.text();
+    if (!text) return {};
+    try {
+      return JSON.parse(text);
+    } catch {
+      return { detail: `Server error (HTTP ${res.status || 'unknown'})` };
+    }
+  }
+  if (typeof res.json === 'function') {
+    try {
+      return await res.json();
+    } catch {
+      return {};
+    }
+  }
+  return {};
+}
+
+/**
  * Centralized fetch client that automatically injects Bearer token
- * from localStorage ('pk_token') and JSON headers when applicable.
+ * from localStorage ('pk_token') and JSON headers when applicable,
+ * with built-in request timeout and external AbortSignal support.
  *
  * @param {string} endpoint - API path or full URL
- * @param {RequestInit} [options={}] - Standard fetch options
+ * @param {RequestInit & { timeoutMs?: number }} [options={}] - Fetch options plus optional timeoutMs
  * @returns {Promise<Response>} Fetch Response object
  */
 export async function apiFetch(endpoint, options = {}) {
@@ -96,7 +146,7 @@ export async function apiFetch(endpoint, options = {}) {
     throw new Error(`Cloud-Connected Desktop Mode Error: ${cfg.error}`);
   }
 
-  const { headers = {}, body, ...restOptions } = options;
+  const { headers = {}, body, timeoutMs = 25000, signal: externalSignal, ...restOptions } = options;
   const mergedHeaders = { ...headers };
 
   // Retrieve auth token from localStorage if not manually set
@@ -130,11 +180,49 @@ export async function apiFetch(endpoint, options = {}) {
     }
   }
 
-  return fetch(targetUrl, {
-    ...restOptions,
-    headers: mergedHeaders,
-    body: finalBody,
-  });
+  const useTimeout = typeof timeoutMs === 'number' && timeoutMs > 0;
+  const canAbort = typeof AbortController !== 'undefined' && (useTimeout || externalSignal);
+  let controller = null;
+  let timeoutId = null;
+  let timedOut = false;
+  let onExternalAbort = null;
+
+  if (canAbort) {
+    controller = new AbortController();
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        controller.abort(externalSignal.reason);
+      } else {
+        onExternalAbort = () => controller.abort(externalSignal.reason);
+        externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+    }
+    if (useTimeout) {
+      timeoutId = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, timeoutMs);
+    }
+  }
+
+  try {
+    return await fetch(targetUrl, {
+      ...restOptions,
+      ...(controller ? { signal: controller.signal } : {}),
+      headers: mergedHeaders,
+      body: finalBody,
+    });
+  } catch (err) {
+    if (timedOut) {
+      throw new Error(`Request timed out after ${Math.round(timeoutMs / 1000)}s. Please try again.`);
+    }
+    throw err;
+  } finally {
+    if (timeoutId !== null) clearTimeout(timeoutId);
+    if (externalSignal && onExternalAbort) {
+      externalSignal.removeEventListener('abort', onExternalAbort);
+    }
+  }
 }
 
 /**

@@ -6,7 +6,7 @@ import {
 import QRImageUploader from '../common/QRImageUploader';
 import VerificationStepper from '../common/VerificationStepper';
 import { useAuth } from '../../context/AuthContext';
-import { apiFetch } from '../../utils/api';
+import { apiFetch, extractErrorMessage, parseJsonResponse } from '../../utils/api';
 
 export default function GovernmentPortal({ currentLang = 'en' }) {
   const { currentUser } = useAuth();
@@ -117,7 +117,7 @@ export default function GovernmentPortal({ currentLang = 'en' }) {
 
   const handleIssueGovernmentCredential = async (e) => {
     e.preventDefault();
-    if (!verifiedResult) return;
+    if (issuingCred || !verifiedResult) return;
     setIssuingCred(true);
     setActionMsg("");
     setErrorMsg("");
@@ -130,21 +130,24 @@ export default function GovernmentPortal({ currentLang = 'en' }) {
     }
 
     try {
+      const trimmedTitle = credTitle.trim() || "BOCW Social Security Welfare Card";
+      const parsedSkills = credSkills ? credSkills.split(',').map(s => s.trim()).filter(Boolean) : [];
       const res = await apiFetch("/api/v1/government/credentials/issue", {
         method: "POST",
+        timeoutMs: 25000,
         body: {
           worker_did: targetWorkerDid,
-          title: credTitle,
+          title: trimmedTitle,
           credential_type: credType,
-          skills: credSkills ? credSkills.split(',').map(s => s.trim()).filter(Boolean) : [credTitle],
+          skills: parsedSkills.length > 0 ? parsedSkills : [trimmedTitle],
           valid_days: 365
         }
       });
-      const data = await res.json();
+      const data = await parseJsonResponse(res);
       if (!res.ok) {
-        throw new Error(data.detail || "Failed to issue credential");
+        throw new Error(extractErrorMessage(data?.detail, data?.message || `Failed to issue credential (HTTP ${res.status})`));
       }
-      setActionMsg(`Official Verifiable Credential "${data.title}" successfully issued and anchored to worker DID!`);
+      setActionMsg(`Official Verifiable Credential "${data.title || trimmedTitle}" successfully issued and anchored to worker DID!`);
     } catch (err) {
       setErrorMsg(err.message || "Failed to issue credential");
     } finally {
@@ -263,7 +266,7 @@ export default function GovernmentPortal({ currentLang = 'en' }) {
           <div className="p-2.5 rounded-xl bg-slate-950/60 border border-slate-800 space-y-1">
             <span className="font-semibold text-blue-300 block">2. Zero-Camera Verification</span>
             <p className="text-slate-400 leading-relaxed">
-              Officers can upload presentation QR files or simulate verification from pre-seeded demo worker profiles.
+              Officers can drag &amp; drop or upload worker presentation QR image files directly without camera hardware.
             </p>
           </div>
           <div className="p-2.5 rounded-xl bg-slate-950/60 border border-slate-800 space-y-1">

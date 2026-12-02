@@ -43,7 +43,7 @@ def set_sqlite_pragma(dbapi_connection, connection_record):
     if "sqlite" in type(dbapi_connection).__module__:
         cursor = dbapi_connection.cursor()
         cursor.execute("PRAGMA foreign_keys=ON")
-        cursor.execute("PRAGMA journal_mode=WAL")
+        cursor.execute("PRAGMA busy_timeout=5000")
         cursor.close()
 
 
@@ -221,6 +221,9 @@ class DBCategoryAuthorizationRequest(Base):
     reason = Column(Text, nullable=True)
     review_reason = Column(Text, nullable=True)
     requested_information = Column(Text, nullable=True)
+    employer_response = Column(Text, nullable=True)
+    employer_responded_at = Column(DateTime, nullable=True)
+    clarification_history_json = Column(Text, nullable=True)
     supporting_documents_json = Column(Text, nullable=True)
     reviewed_by = Column(String(128), nullable=True)
 
@@ -589,6 +592,7 @@ def init_db():
     with engine.connect() as conn:
         if engine.dialect.name == "sqlite":
             try:
+                conn.execute(text("PRAGMA journal_mode=WAL;"))
                 # 1. Ensure partial unique index exists in SQLite
                 conn.execute(text(
                     "CREATE UNIQUE INDEX IF NOT EXISTS uq_active_category_scope "
@@ -663,6 +667,16 @@ def init_db():
                 for col_name, col_type in worker_cols:
                     if col_name not in existing_worker_cols:
                         cursor.execute(f"ALTER TABLE worker_profiles ADD COLUMN {col_name} {col_type}")
+
+                existing_cat_cols = {col[1] for col in cursor.execute("PRAGMA table_info(category_authorization_requests)").fetchall()}
+                cat_cols = [
+                    ("employer_response", "TEXT"),
+                    ("employer_responded_at", "TIMESTAMP"),
+                    ("clarification_history_json", "TEXT")
+                ]
+                for col_name, col_type in cat_cols:
+                    if col_name not in existing_cat_cols:
+                        cursor.execute(f"ALTER TABLE category_authorization_requests ADD COLUMN {col_name} {col_type}")
 
                 conn.connection.commit()
             except Exception:
@@ -754,6 +768,11 @@ def init_db():
                             FOR EACH ROW EXECUTE FUNCTION prevent_audit_log_modification();
                         END IF;
                     END $$;
+                """))
+                conn.execute(text("""
+                    ALTER TABLE category_authorization_requests ADD COLUMN IF NOT EXISTS employer_response TEXT;
+                    ALTER TABLE category_authorization_requests ADD COLUMN IF NOT EXISTS employer_responded_at TIMESTAMP;
+                    ALTER TABLE category_authorization_requests ADD COLUMN IF NOT EXISTS clarification_history_json TEXT;
                 """))
                 conn.commit()
             except Exception as pg_err:

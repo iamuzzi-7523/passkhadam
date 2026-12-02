@@ -7,7 +7,7 @@ import {
   Calendar, RotateCcw, X, AlertTriangle
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
-import { apiFetch } from '../../utils/api';
+import { apiFetch, extractErrorMessage, parseJsonResponse } from '../../utils/api';
 
 // Custom hook: 300ms debounce for text inputs
 function useDebounce(value, delay = 300) {
@@ -268,6 +268,7 @@ export default function AdminPortal({ currentLang = 'en' }) {
   const [orgAction, setOrgAction] = useState('APPROVE');
   const [orgReason, setOrgReason] = useState('');
   const [orgNotes, setOrgNotes] = useState('');
+  const [orgDecisionError, setOrgDecisionError] = useState('');
   const [activationLink, setActivationLink] = useState(null);
   const [activationToken, setActivationToken] = useState(null);
   const [copiedLink, setCopiedLink] = useState(false);
@@ -307,6 +308,7 @@ export default function AdminPortal({ currentLang = 'en' }) {
   const [catDecisionModalOpen, setCatDecisionModalOpen] = useState(false);
   const [catAction, setCatAction] = useState('APPROVE');
   const [catReason, setCatReason] = useState('');
+  const [catDecisionError, setCatDecisionError] = useState('');
   const [discontinueModalOpen, setDiscontinueModalOpen] = useState(false);
   const [discontinueReason, setDiscontinueReason] = useState('');
   const [suspendModalOpen, setSuspendModalOpen] = useState(false);
@@ -314,6 +316,7 @@ export default function AdminPortal({ currentLang = 'en' }) {
   const [officerSuspendModalOpen, setOfficerSuspendModalOpen] = useState(false);
   const [selectedOfficerForSuspend, setSelectedOfficerForSuspend] = useState(null);
   const [officerSuspendReason, setOfficerSuspendReason] = useState('');
+  const [officerSuspendError, setOfficerSuspendError] = useState('');
   const [officerSuspendSubmitting, setOfficerSuspendSubmitting] = useState(false);
 
   // Tab 3: Government Officers
@@ -568,6 +571,7 @@ export default function AdminPortal({ currentLang = 'en' }) {
     setOrgAction(org.status === 'PENDING_REVIEW' ? 'APPROVE' : 'SUSPEND');
     setOrgReason('');
     setOrgNotes('');
+    setOrgDecisionError('');
     setOrgDecisionModalOpen(true);
   };
 
@@ -576,7 +580,7 @@ export default function AdminPortal({ currentLang = 'en' }) {
     if (!selectedOrg) return;
 
     if (['REJECT', 'REQUEST_MORE_INFO', 'SUSPEND', 'DISABLE'].includes(orgAction) && !orgReason.trim()) {
-      alert(`Reason is mandatory for action: ${orgAction}`);
+      setOrgDecisionError(`Reason is mandatory for action: ${orgAction}`);
       return;
     }
 
@@ -584,6 +588,7 @@ export default function AdminPortal({ currentLang = 'en' }) {
       setLoading(true);
       setErrorMsg('');
       setActionMsg('');
+      setOrgDecisionError('');
       const res = await apiFetch(`/api/v1/admin/decide-organization/${selectedOrg.id}`, {
         method: 'POST',
         body: {
@@ -592,8 +597,8 @@ export default function AdminPortal({ currentLang = 'en' }) {
           notes: orgNotes
         }
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.detail || 'Failed to update organization status');
+      const data = await parseJsonResponse(res);
+      if (!res.ok) throw new Error(extractErrorMessage(data?.detail, 'Failed to update organization status'));
 
       if (data.activation_link) {
         setActivationLink(data.activation_link);
@@ -612,8 +617,11 @@ export default function AdminPortal({ currentLang = 'en' }) {
       setOrgDecisionModalOpen(false);
       await fetchOrganizations();
       await fetchPendingOrganizations();
+      await fetchAuditLogs();
     } catch (err) {
-      setErrorMsg(err.message);
+      const msg = err.message || 'Failed to update organization status';
+      setOrgDecisionError(msg);
+      setErrorMsg(msg);
     } finally {
       setLoading(false);
     }
@@ -656,6 +664,7 @@ export default function AdminPortal({ currentLang = 'en' }) {
     setSelectedCatReq(req);
     setCatAction('APPROVE');
     setCatReason('');
+    setCatDecisionError('');
     setCatDecisionModalOpen(true);
   };
 
@@ -664,29 +673,35 @@ export default function AdminPortal({ currentLang = 'en' }) {
     if (!selectedCatReq) return;
 
     if (['REJECT', 'REQUEST_MORE_INFO', 'SUSPEND'].includes(catAction) && !catReason.trim()) {
-      alert(`Reason is mandatory for ${catAction}`);
+      setCatDecisionError(`Reason / prompt is mandatory for ${catAction}`);
       return;
     }
 
     try {
       setLoading(true);
       setErrorMsg('');
-      const res = await apiFetch(`/api/v1/admin/decide-category/${selectedCatReq.id}`, {
+      setActionMsg('');
+      setCatDecisionError('');
+      const res = await apiFetch(`/api/v1/admin/category-requests/${selectedCatReq.id}/review`, {
         method: 'POST',
+        timeoutMs: 25000,
         body: {
           action: catAction,
-          reason: catReason,
-          requested_information: catAction === 'REQUEST_MORE_INFO' ? catReason : undefined
+          reason: catReason.trim(),
+          requested_information: catAction === 'REQUEST_MORE_INFO' ? catReason.trim() : undefined
         }
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.detail || 'Failed to decide category scope');
+      const data = await parseJsonResponse(res);
+      if (!res.ok) throw new Error(extractErrorMessage(data?.detail, data?.message || 'Failed to decide category scope'));
 
       setActionMsg(`Category request for '${data.category}' transitioned to ${data.status}`);
       setCatDecisionModalOpen(false);
       await fetchCategories();
+      await fetchAuditLogs();
     } catch (err) {
-      setErrorMsg(err.message);
+      const msg = err.message || 'Failed to decide category scope';
+      setCatDecisionError(msg);
+      setErrorMsg(msg);
     } finally {
       setLoading(false);
     }
@@ -843,37 +858,67 @@ export default function AdminPortal({ currentLang = 'en' }) {
   const handleOpenOfficerSuspend = (off) => {
     setSelectedOfficerForSuspend(off);
     setOfficerSuspendReason('');
+    setOfficerSuspendError('');
+    setOfficerSuspendSubmitting(false);
     setOfficerSuspendModalOpen(true);
+  };
+
+  const handleCloseOfficerSuspend = () => {
+    setOfficerSuspendModalOpen(false);
+    setSelectedOfficerForSuspend(null);
+    setOfficerSuspendReason('');
+    setOfficerSuspendError('');
+    setOfficerSuspendSubmitting(false);
   };
 
   const submitOfficerSuspend = async (e) => {
     e.preventDefault();
-    if (!selectedOfficerForSuspend) return;
-    if (!officerSuspendReason.trim()) {
-      alert('Suspension reason is strictly mandatory');
+    if (officerSuspendSubmitting || !selectedOfficerForSuspend) return;
+    const trimmedReason = officerSuspendReason.trim();
+    if (!trimmedReason) {
+      setOfficerSuspendError('Suspension reason is strictly mandatory');
+      return;
+    }
+
+    const officerId = selectedOfficerForSuspend.id ?? selectedOfficerForSuspend.officer_id;
+    if (!officerId) {
+      setOfficerSuspendError('Invalid officer identifier');
       return;
     }
 
     try {
       setOfficerSuspendSubmitting(true);
+      setOfficerSuspendError('');
       setErrorMsg('');
-      const res = await apiFetch(`/api/v1/admin/government-officers/${selectedOfficerForSuspend.id}/status`, {
+      setActionMsg('');
+      const res = await apiFetch(`/api/v1/admin/government-officers/${officerId}/status`, {
         method: 'POST',
+        timeoutMs: 25000,
         body: {
           status: 'SUSPENDED',
-          reason: officerSuspendReason.trim()
+          reason: trimmedReason
         }
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.detail || 'Failed to suspend officer');
+      const data = await parseJsonResponse(res);
+      if (!res.ok) {
+        throw new Error(extractErrorMessage(data?.detail, data?.message || `Failed to suspend officer (HTTP ${res.status})`));
+      }
 
-      setActionMsg(`Officer '${data.officer_name || data.full_name || selectedOfficerForSuspend.id}' has been suspended.`);
+      const nextStatus = (data?.status || 'SUSPENDED').toUpperCase();
+      setOfficers(prev => prev.map(o => (
+        o.id === officerId ? { ...o, ...data, status: nextStatus } : o
+      )));
+      setActionMsg(`Officer '${data.officer_name || data.full_name || officerId}' status updated to ${nextStatus}.`);
       setOfficerSuspendModalOpen(false);
       setSelectedOfficerForSuspend(null);
       setOfficerSuspendReason('');
+      setOfficerSuspendError('');
       await fetchOfficers();
+      await fetchAuditLogs();
     } catch (err) {
-      setErrorMsg(err.message || 'Failed to suspend officer');
+      const msg = err.message || 'Failed to suspend officer';
+      setOfficerSuspendError(msg);
+      setErrorMsg(msg);
     } finally {
       setOfficerSuspendSubmitting(false);
     }
@@ -883,15 +928,24 @@ export default function AdminPortal({ currentLang = 'en' }) {
     try {
       setLoading(true);
       setErrorMsg('');
+      setActionMsg('');
       const res = await apiFetch(`/api/v1/admin/government-officers/${officerId}/status`, {
         method: 'POST',
+        timeoutMs: 25000,
         body: { status: 'ACTIVE', reason: 'Reactivated by admin' }
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.detail || 'Failed to reactivate officer');
+      const data = await parseJsonResponse(res);
+      if (!res.ok) {
+        throw new Error(extractErrorMessage(data?.detail, data?.message || `Failed to reactivate officer (HTTP ${res.status})`));
+      }
 
-      setActionMsg(`Officer '${data.officer_name || data.full_name || officerId}' reactivated to ACTIVE.`);
+      const nextStatus = (data?.status || 'ACTIVE').toUpperCase();
+      setOfficers(prev => prev.map(o => (
+        o.id === officerId ? { ...o, ...data, status: nextStatus } : o
+      )));
+      setActionMsg(`Officer '${data.officer_name || data.full_name || officerId}' reactivated to ${nextStatus}.`);
       await fetchOfficers();
+      await fetchAuditLogs();
     } catch (err) {
       setErrorMsg(err.message || 'Failed to reactivate officer');
     } finally {
@@ -900,14 +954,15 @@ export default function AdminPortal({ currentLang = 'en' }) {
   };
 
   const handleUpdateOfficerStatus = async (officerId, newStatus) => {
-    if (newStatus === 'SUSPENDED') {
+    const normalized = String(newStatus || '').trim().toUpperCase();
+    if (normalized === 'SUSPENDED') {
       const off = officers.find(o => o.id === officerId);
       if (off) {
         handleOpenOfficerSuspend(off);
         return;
       }
     }
-    if (newStatus === 'ACTIVE') {
+    if (normalized === 'ACTIVE') {
       await handleReactivateOfficer(officerId);
       return;
     }
@@ -916,13 +971,17 @@ export default function AdminPortal({ currentLang = 'en' }) {
       setErrorMsg('');
       const res = await apiFetch(`/api/v1/admin/government-officers/${officerId}/status`, {
         method: 'POST',
-        body: { status: newStatus, reason: `Admin updated status to ${newStatus}` }
+        timeoutMs: 25000,
+        body: { status: normalized, reason: `Admin updated status to ${normalized}` }
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.detail || 'Failed to update officer status');
+      const data = await parseJsonResponse(res);
+      if (!res.ok) {
+        throw new Error(extractErrorMessage(data?.detail, data?.message || 'Failed to update officer status'));
+      }
 
       setActionMsg(`Officer '${data.officer_name || data.full_name || officerId}' status updated to ${data.status}`);
       await fetchOfficers();
+      await fetchAuditLogs();
     } catch (err) {
       setErrorMsg(err.message);
     } finally {
@@ -1014,27 +1073,29 @@ export default function AdminPortal({ currentLang = 'en' }) {
 
   // Derived category lists for dedicated workflow views (Views 3-6)
   const pendingCatRequests = categoryRequests.filter(req => 
-    ['PENDING', 'PENDING_REVIEW'].includes(req.status)
+    ['PENDING', 'PENDING_REVIEW'].includes((req.status || '').toUpperCase())
   );
 
   const activeScopeRequests = categoryRequests.filter(req => 
-    req.status === 'APPROVED' && (req.is_active_scope === true || req.is_active_scope === undefined)
+    (req.status || '').toUpperCase() === 'APPROVED' && (req.is_active_scope === true || req.is_active_scope === undefined)
   );
 
   const rejectedCatRequests = categoryRequests.filter(req => {
-    const isMatch = ['REJECTED', 'REQUEST_MORE_INFO', 'MORE_INFO_REQUIRED', 'MORE_INFO'].includes(req.status);
+    const st = (req.status || '').toUpperCase();
+    const isMatch = ['REJECTED', 'REQUEST_MORE_INFO', 'MORE_INFO_REQUIRED', 'MORE_INFO'].includes(st);
     if (!isMatch) return false;
-    if (rejectedFilter === 'REJECTED') return req.status === 'REJECTED';
-    if (rejectedFilter === 'MORE_INFO_REQUIRED') return ['REQUEST_MORE_INFO', 'MORE_INFO_REQUIRED', 'MORE_INFO'].includes(req.status);
+    if (rejectedFilter === 'REJECTED') return st === 'REJECTED';
+    if (rejectedFilter === 'MORE_INFO_REQUIRED') return ['REQUEST_MORE_INFO', 'MORE_INFO_REQUIRED', 'MORE_INFO'].includes(st);
     return true;
   });
 
   const historyCatRequests = categoryRequests.filter(req => {
-    const isHistory = ['DISCONTINUED', 'SUSPENDED', 'SUPERSEDED'].includes(req.status) || (req.is_active_scope === false && req.status !== 'PENDING' && req.status !== 'PENDING_REVIEW');
+    const st = (req.status || '').toUpperCase();
+    const isHistory = ['DISCONTINUED', 'SUSPENDED', 'SUPERSEDED'].includes(st) || (req.is_active_scope === false && st !== 'PENDING' && st !== 'PENDING_REVIEW');
     if (!isHistory) return false;
-    if (historyFilter === 'DISCONTINUED') return req.status === 'DISCONTINUED';
-    if (historyFilter === 'SUSPENDED') return req.status === 'SUSPENDED';
-    if (historyFilter === 'SUPERSEDED') return req.status === 'SUPERSEDED';
+    if (historyFilter === 'DISCONTINUED') return st === 'DISCONTINUED';
+    if (historyFilter === 'SUSPENDED') return st === 'SUSPENDED';
+    if (historyFilter === 'SUPERSEDED') return st === 'SUPERSEDED';
     return true;
   });
 
@@ -1442,11 +1503,20 @@ export default function AdminPortal({ currentLang = 'en' }) {
                       <tr key={org.id} className="hover:bg-slate-800/30 transition">
                         <td className="py-3 px-3">
                           <div className="font-semibold text-white">{org.name}</div>
-                          <div className="text-[11px] font-mono text-slate-400">{org.registration_ref_number || org.reg_number || 'N/A'}</div>
+                          <div className="text-[11px] font-mono text-slate-400">
+                            Ref: {org.registration_ref_number || org.reg_number || 'N/A'}
+                          </div>
+                          {org.registration_number && (
+                            <div className="text-[10px] font-mono text-slate-500">
+                              PAN/CIN/Reg: {org.registration_number}
+                            </div>
+                          )}
                         </td>
                         <td className="py-3 px-3">
-                          <div className="text-slate-200">{org.official_email || 'N/A'}</div>
-                          <div className="text-[11px] text-slate-400">{org.contact_person || 'N/A'} {org.official_phone ? `• ${org.official_phone}` : ''}</div>
+                          <div className="text-slate-200">{org.official_email || org.email || 'N/A'}</div>
+                          <div className="text-[11px] text-slate-400">
+                            {org.contact_person || 'N/A'} • {org.official_phone || org.phone || org.contact_phone || 'N/A'}
+                          </div>
                         </td>
                         <td className="py-3 px-3 text-slate-300">
                           {org.business_type || 'Private Ltd'}
@@ -1624,11 +1694,20 @@ export default function AdminPortal({ currentLang = 'en' }) {
                       <tr key={org.id} className="hover:bg-slate-800/30 transition">
                         <td className="py-3 px-3">
                           <div className="font-semibold text-white">{org.name}</div>
-                          <div className="text-[11px] font-mono text-amber-400">{org.registration_ref_number || org.reg_number || 'N/A'}</div>
+                          <div className="text-[11px] font-mono text-amber-400">
+                            Ref: {org.registration_ref_number || org.reg_number || 'N/A'}
+                          </div>
+                          {org.registration_number && (
+                            <div className="text-[10px] font-mono text-slate-400">
+                              PAN/CIN/Reg: {org.registration_number}
+                            </div>
+                          )}
                         </td>
                         <td className="py-3 px-3">
-                          <div className="text-slate-200">{org.official_email || 'N/A'}</div>
-                          <div className="text-[11px] text-slate-400">{org.contact_person || 'N/A'}</div>
+                          <div className="text-slate-200">{org.official_email || org.email || 'N/A'}</div>
+                          <div className="text-[11px] text-slate-400">
+                            {org.contact_person || 'N/A'} • {org.official_phone || org.phone || org.contact_phone || 'N/A'}
+                          </div>
                         </td>
                         <td className="py-3 px-3 text-slate-300">
                           {org.business_type || 'Private Ltd'} {org.state_code ? `(${org.state_code})` : ''}
@@ -1744,43 +1823,79 @@ export default function AdminPortal({ currentLang = 'en' }) {
                           <th className="py-3 px-3">Skill Level &amp; Nature</th>
                           <th className="py-3 px-3">Version</th>
                           <th className="py-3 px-3">Status</th>
+                          <th className="py-3 px-3">Rationale &amp; Employer Clarification</th>
                           <th className="py-3 px-3 text-right">Actions</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-800/60 font-mono text-[11px]">
                         {paginatedPendingCats.length === 0 ? (
                           <tr>
-                            <td colSpan={6} className="py-6 text-center text-slate-500 italic font-sans">
+                            <td colSpan={7} className="py-6 text-center text-slate-500 italic font-sans">
                               No pending category scope requests awaiting review.
                             </td>
                           </tr>
                         ) : (
-                          paginatedPendingCats.map(req => (
-                            <tr key={req.id} className="hover:bg-slate-800/30 transition">
-                              <td className="py-3 px-3 font-sans">
-                                <div className="font-semibold text-white">{req.organization_name || `Org #${req.organization_id}`}</div>
-                                <div className="text-[10px] text-slate-400">{req.registration_ref_number || 'N/A'}</div>
-                              </td>
-                              <td className="py-3 px-3 font-semibold text-white font-sans">{req.category}</td>
-                              <td className="py-3 px-3 text-slate-300 font-sans">
-                                {req.skill_level || 'Skilled'} • {req.nature_of_employment || 'Contract'}
-                              </td>
-                              <td className="py-3 px-3 text-blue-400">v{req.request_version || 1}</td>
-                              <td className="py-3 px-3 font-sans">
-                                <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/15 text-amber-300 border border-amber-500/30">
-                                  PENDING
-                                </span>
-                              </td>
-                              <td className="py-3 px-3 text-right font-sans">
-                                <button
-                                  onClick={() => handleOpenCatDecision(req)}
-                                  className="px-3 py-1.5 bg-blue-600/20 hover:bg-blue-600/30 text-blue-300 border border-blue-500/30 rounded-lg text-[11px] font-semibold transition"
-                                >
-                                  Decide Scope
-                                </button>
-                              </td>
-                            </tr>
-                          ))
+                          paginatedPendingCats.map(req => {
+                            const st = (req.status || 'PENDING').toUpperCase();
+                            const priorPrompt = req.requested_information || req.review_reason;
+                            return (
+                              <tr key={req.id} className={`hover:bg-slate-800/30 transition ${req.employer_response ? 'bg-cyan-950/15' : ''}`}>
+                                <td className="py-3 px-3 font-sans">
+                                  <div className="font-semibold text-white">{req.organization_name || `Org #${req.organization_id}`}</div>
+                                  <div className="text-[10px] text-slate-400">{req.registration_ref_number || 'N/A'}</div>
+                                </td>
+                                <td className="py-3 px-3 font-semibold text-white font-sans">{req.category}</td>
+                                <td className="py-3 px-3 text-slate-300 font-sans">
+                                  {req.skill_level || 'Skilled'} • {req.nature_of_employment || 'Contract'}
+                                </td>
+                                <td className="py-3 px-3 text-blue-400">v{req.request_version || 1}</td>
+                                <td className="py-3 px-3 font-sans space-y-1">
+                                  <span className={`inline-block px-2.5 py-0.5 rounded-full text-[10px] font-bold ${
+                                    st === 'PENDING_REVIEW'
+                                      ? 'bg-blue-500/15 text-blue-300 border border-blue-500/30'
+                                      : 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
+                                  }`}>
+                                    {st.replace(/_/g, ' ')}
+                                  </span>
+                                  {req.employer_response && (
+                                    <span className="block w-fit px-2 py-0.5 rounded-full text-[9px] font-bold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                                      INFO PROVIDED
+                                    </span>
+                                  )}
+                                </td>
+                                <td className="py-3 px-3 font-sans max-w-xs space-y-1">
+                                  {req.employer_response && (
+                                    <div className="p-2 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-emerald-200 text-[11px]">
+                                      <span className="font-semibold text-emerald-300 block text-[10px] uppercase">Employer Updated Info:</span>
+                                      <span className="break-words">{req.employer_response}</span>
+                                    </div>
+                                  )}
+                                  {priorPrompt && (
+                                    <div className="text-[10px] text-amber-300/90 break-words">
+                                      <strong>Prior Prompt:</strong> {priorPrompt}
+                                    </div>
+                                  )}
+                                  {req.reason && (
+                                    <div className="text-[11px] text-slate-400 break-words">
+                                      {req.reason}
+                                    </div>
+                                  )}
+                                  {!req.employer_response && !priorPrompt && !req.reason && (
+                                    <span className="text-slate-500 italic text-[11px]">No rationale provided</span>
+                                  )}
+                                </td>
+                                <td className="py-3 px-3 text-right font-sans">
+                                  <button
+                                    type="button"
+                                    onClick={() => handleOpenCatDecision(req)}
+                                    className="px-3 py-1.5 bg-blue-600/20 hover:bg-blue-600/30 text-blue-300 border border-blue-500/30 rounded-lg text-[11px] font-semibold transition"
+                                  >
+                                    Decide Scope
+                                  </button>
+                                </td>
+                              </tr>
+                            );
+                          })
                         )}
                       </tbody>
                     </table>
@@ -2085,8 +2200,15 @@ export default function AdminPortal({ currentLang = 'en' }) {
                                   {req.status.replace(/_/g, ' ')}
                                 </span>
                               </td>
-                              <td className="py-3 px-3 text-slate-300 max-w-xs break-words">
-                                {req.reason || req.admin_notes || req.feedback || req.review_reason || 'No explanation provided'}
+                              <td className="py-3 px-3 text-slate-300 max-w-xs break-words space-y-1">
+                                <div>
+                                  {req.requested_information || req.review_reason || req.admin_notes || req.feedback || req.reason || 'No explanation provided'}
+                                </div>
+                                {req.employer_response && (
+                                  <div className="p-1.5 rounded bg-cyan-500/10 border border-cyan-500/30 text-cyan-200 text-[10px]">
+                                    <strong>Employer Clarification:</strong> {req.employer_response}
+                                  </div>
+                                )}
                               </td>
                               <td className="py-3 px-3 text-right">
                                 <button
@@ -2503,19 +2625,25 @@ export default function AdminPortal({ currentLang = 'en' }) {
                           </div>
                         </td>
                         <td className="py-3 px-3">
-                          <span className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold ${
-                            off.status === 'ACTIVE' ? 'bg-emerald-500/15 text-emerald-400 border border-emerald-500/30' :
-                            off.status === 'PROVISIONED' ? 'bg-purple-500/15 text-purple-300 border border-purple-500/30' :
-                            off.status === 'SUSPENDED' ? 'bg-rose-500/15 text-rose-400 border border-rose-500/30' :
-                            'bg-slate-800 text-slate-400 border border-slate-700'
-                          }`}>
-                            {off.status}
-                          </span>
+                          {(() => {
+                            const normStatus = (off.status || '').trim().toUpperCase();
+                            return (
+                              <span className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold ${
+                                normStatus === 'ACTIVE' ? 'bg-emerald-500/15 text-emerald-400 border border-emerald-500/30' :
+                                normStatus === 'PROVISIONED' ? 'bg-purple-500/15 text-purple-300 border border-purple-500/30' :
+                                normStatus === 'SUSPENDED' ? 'bg-rose-500/15 text-rose-400 border border-rose-500/30' :
+                                'bg-slate-800 text-slate-400 border border-slate-700'
+                              }`}>
+                                {normStatus || off.status}
+                              </span>
+                            );
+                          })()}
                         </td>
                         <td className="py-3 px-3 text-right">
                           <div className="flex items-center justify-end gap-1.5">
-                            {off.status === 'SUSPENDED' ? (
+                            {(off.status || '').trim().toUpperCase() === 'SUSPENDED' ? (
                               <button
+                                type="button"
                                 onClick={() => handleReactivateOfficer(off.id)}
                                 className="px-2 py-1 bg-emerald-600/20 hover:bg-emerald-600/30 text-emerald-300 border border-emerald-500/30 rounded-lg text-[10px] font-semibold"
                               >
@@ -2523,6 +2651,7 @@ export default function AdminPortal({ currentLang = 'en' }) {
                               </button>
                             ) : (
                               <button
+                                type="button"
                                 onClick={() => handleOpenOfficerSuspend(off)}
                                 className="px-2 py-1 bg-rose-600/20 hover:bg-rose-600/30 text-rose-300 border border-rose-500/30 rounded-lg text-[10px] font-semibold"
                               >
@@ -2530,6 +2659,7 @@ export default function AdminPortal({ currentLang = 'en' }) {
                               </button>
                             )}
                             <button
+                              type="button"
                               onClick={() => handleResendOfficerActivation(off.id)}
                               className="px-2 py-1 bg-slate-800 hover:bg-slate-750 text-slate-300 border border-slate-700 rounded-lg text-[10px]"
                               title="Resend activation invitation email"
@@ -2716,19 +2846,73 @@ export default function AdminPortal({ currentLang = 'en' }) {
 
       {/* Organization Review/Decision Modal */}
       {orgDecisionModalOpen && selectedOrg && (
-        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-slate-900 border border-slate-800 rounded-2xl max-w-md w-full p-6 shadow-2xl space-y-4 text-xs">
+        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-slate-900 border border-slate-800 rounded-2xl max-w-lg w-full p-6 shadow-2xl space-y-4 text-xs my-8">
             <div className="flex items-center justify-between border-b border-slate-800 pb-3">
               <h3 className="font-bold text-white text-base">Decide Organization Standing</h3>
-              <button onClick={() => setOrgDecisionModalOpen(false)} className="text-slate-400 hover:text-white">✕</button>
+              <button type="button" onClick={() => setOrgDecisionModalOpen(false)} className="text-slate-400 hover:text-white">✕</button>
             </div>
 
             <form onSubmit={submitOrgDecision} className="space-y-3">
-              <div>
-                <span className="text-slate-400">Target Organization:</span>
-                <div className="font-bold text-white text-sm">{selectedOrg.name}</div>
-                <div className="text-[11px] font-mono text-slate-400">Current Status: {selectedOrg.status}</div>
+              <div className="p-3.5 rounded-xl bg-slate-950/80 border border-slate-800 space-y-2.5">
+                <div className="flex items-start justify-between gap-2 border-b border-slate-800/80 pb-2">
+                  <div>
+                    <span className="text-[10px] uppercase tracking-wider text-slate-400 block">Target Organization</span>
+                    <div className="font-bold text-white text-sm">{selectedOrg.name}</div>
+                    {(selectedOrg.business_type || selectedOrg.nature_of_business) && (
+                      <div className="text-[11px] text-slate-400 mt-0.5">
+                        {selectedOrg.business_type || 'Private Limited'}
+                        {selectedOrg.nature_of_business ? ` • ${selectedOrg.nature_of_business}` : ''}
+                      </div>
+                    )}
+                  </div>
+                  <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold shrink-0 ${
+                    selectedOrg.status === 'APPROVED' ? 'bg-emerald-500/15 text-emerald-400 border border-emerald-500/30' :
+                    selectedOrg.status === 'ACTIVE' ? 'bg-cyan-500/15 text-cyan-400 border border-cyan-500/30' :
+                    selectedOrg.status === 'PENDING_REVIEW' ? 'bg-amber-500/15 text-amber-300 border border-amber-500/30' :
+                    selectedOrg.status === 'SUSPENDED' ? 'bg-rose-500/15 text-rose-400 border border-rose-500/30' :
+                    'bg-slate-800 text-slate-400 border border-slate-700'
+                  }`}>
+                    {selectedOrg.status}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-[11px]">
+                  <div>
+                    <span className="text-slate-500 block text-[10px] uppercase">Contact Person Name</span>
+                    <span className="text-slate-200 font-semibold">{selectedOrg.contact_person || 'N/A'}</span>
+                  </div>
+                  <div>
+                    <span className="text-slate-500 block text-[10px] uppercase">Email</span>
+                    <span className="text-slate-200 font-mono break-all">{selectedOrg.official_email || selectedOrg.email || 'N/A'}</span>
+                  </div>
+                  <div>
+                    <span className="text-slate-500 block text-[10px] uppercase">Phone Number</span>
+                    <span className="text-slate-200 font-mono">{selectedOrg.official_phone || selectedOrg.phone || selectedOrg.contact_phone || 'N/A'}</span>
+                  </div>
+                  <div>
+                    <span className="text-slate-500 block text-[10px] uppercase">PAN / CIN / Registration Number</span>
+                    <span className="text-amber-300 font-mono font-semibold">{selectedOrg.registration_number || selectedOrg.pan_cin_number || selectedOrg.registration_ref_number || 'N/A'}</span>
+                  </div>
+                  <div className="sm:col-span-2">
+                    <span className="text-slate-500 block text-[10px] uppercase">Registration Ref Number</span>
+                    <span className="text-blue-300 font-mono font-semibold">{selectedOrg.registration_ref_number || selectedOrg.reg_number || 'N/A'}</span>
+                  </div>
+                  {selectedOrg.business_address && (
+                    <div className="sm:col-span-2">
+                      <span className="text-slate-500 block text-[10px] uppercase">Registered Business Address</span>
+                      <span className="text-slate-300">{selectedOrg.business_address}</span>
+                    </div>
+                  )}
+                </div>
               </div>
+
+              {orgDecisionError && (
+                <div className="p-2.5 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-400 text-xs flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                  <span>{orgDecisionError}</span>
+                </div>
+              )}
 
               <div>
                 <label className="block text-slate-400 font-semibold mb-1">Select Action</label>
@@ -2794,25 +2978,83 @@ export default function AdminPortal({ currentLang = 'en' }) {
 
       {/* Category Decision Modal */}
       {catDecisionModalOpen && selectedCatReq && (
-        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-slate-900 border border-slate-800 rounded-2xl max-w-md w-full p-6 shadow-2xl space-y-4 text-xs">
+        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-slate-900 border border-slate-800 rounded-2xl max-w-lg w-full p-6 shadow-2xl space-y-4 text-xs my-8">
             <div className="flex items-center justify-between border-b border-slate-800 pb-3">
               <h3 className="font-bold text-white text-base">Decide Category Scope</h3>
-              <button onClick={() => setCatDecisionModalOpen(false)} className="text-slate-400 hover:text-white">✕</button>
+              <button type="button" onClick={() => setCatDecisionModalOpen(false)} className="text-slate-400 hover:text-white">✕</button>
             </div>
 
             <form onSubmit={submitCatDecision} className="space-y-3">
-              <div>
-                <span className="text-slate-400">Trade:</span>
-                <div className="font-bold text-white text-sm">{selectedCatReq.category}</div>
-                <div className="text-[11px] text-slate-400">Org: {selectedCatReq.organization_name}</div>
+              <div className="p-3.5 rounded-xl bg-slate-950/80 border border-slate-800 space-y-2">
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <span className="text-[10px] uppercase text-slate-400 block">Requested Trade Scope</span>
+                    <div className="font-bold text-white text-sm">{selectedCatReq.category}</div>
+                    <div className="text-[11px] text-slate-400">
+                      Org: {selectedCatReq.organization_name || `Org #${selectedCatReq.organization_id}`} • {selectedCatReq.skill_level || 'Skilled'} • {selectedCatReq.nature_of_employment || 'Contract'} • v{selectedCatReq.request_version || 1}
+                    </div>
+                  </div>
+                  <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-slate-800 text-slate-300 border border-slate-700 shrink-0">
+                    {(selectedCatReq.status || '').replace(/_/g, ' ')}
+                  </span>
+                </div>
+
+                {selectedCatReq.reason && (
+                  <div className="pt-1.5 border-t border-slate-800/70">
+                    <span className="text-[10px] uppercase text-slate-500 block">Employer Rationale</span>
+                    <p className="text-slate-300 text-[11px]">{selectedCatReq.reason}</p>
+                  </div>
+                )}
+
+                {(selectedCatReq.requested_information || selectedCatReq.review_reason) && (
+                  <div className="p-2 rounded-lg bg-amber-500/10 border border-amber-500/30">
+                    <span className="text-[10px] uppercase text-amber-300 font-semibold block">Admin Prompt / Prior Review Note</span>
+                    <p className="text-amber-100 text-[11px]">{selectedCatReq.requested_information || selectedCatReq.review_reason}</p>
+                  </div>
+                )}
+
+                {selectedCatReq.employer_response && (
+                  <div className="p-2.5 rounded-lg bg-emerald-500/10 border border-emerald-500/30 space-y-0.5">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[10px] uppercase text-emerald-300 font-bold">Employer Updated Clarification / Response</span>
+                      {selectedCatReq.employer_responded_at && (
+                        <span className="text-[10px] text-emerald-400/80 font-mono">
+                          {formatUtcTimestamp(selectedCatReq.employer_responded_at)}
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-emerald-100 text-xs leading-relaxed break-words">{selectedCatReq.employer_response}</p>
+                  </div>
+                )}
+
+                {Array.isArray(selectedCatReq.clarification_history) && selectedCatReq.clarification_history.length > 0 && (
+                  <div className="pt-1.5 border-t border-slate-800/70 space-y-1 max-h-28 overflow-y-auto">
+                    <span className="text-[10px] uppercase text-slate-500 block font-semibold">Clarification History</span>
+                    {selectedCatReq.clarification_history.map((entry, idx) => (
+                      <div key={idx} className="text-[11px] text-slate-300 border-l-2 border-slate-700 pl-2">
+                        <span className="font-semibold text-blue-300">{entry.role || 'SYSTEM'}</span>: {entry.message}
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
+
+              {catDecisionError && (
+                <div className="p-2.5 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-400 text-xs flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                  <span>{catDecisionError}</span>
+                </div>
+              )}
 
               <div>
                 <label className="block text-slate-400 font-semibold mb-1">Decision</label>
                 <select
                   value={catAction}
-                  onChange={(e) => setCatAction(e.target.value)}
+                  onChange={(e) => {
+                    setCatAction(e.target.value);
+                    if (catDecisionError) setCatDecisionError('');
+                  }}
                   className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-white outline-none"
                 >
                   <option value="APPROVE">APPROVE (Authorize on-chain)</option>
@@ -2824,11 +3066,17 @@ export default function AdminPortal({ currentLang = 'en' }) {
 
               {['REJECT', 'REQUEST_MORE_INFO', 'SUSPEND'].includes(catAction) && (
                 <div>
-                  <label className="block text-amber-400 font-semibold mb-1">Reason *</label>
+                  <label className="block text-amber-400 font-semibold mb-1">
+                    {catAction === 'REQUEST_MORE_INFO' ? 'Information Requested from Employer *' : 'Reason *'}
+                  </label>
                   <textarea
                     value={catReason}
-                    onChange={(e) => setCatReason(e.target.value)}
+                    onChange={(e) => {
+                      setCatReason(e.target.value);
+                      if (catDecisionError) setCatDecisionError('');
+                    }}
                     rows={2}
+                    placeholder={catAction === 'REQUEST_MORE_INFO' ? 'Specify the exact documents or clarification required from the employer...' : 'Provide governance reason...'}
                     className="w-full px-3 py-2 bg-slate-950 border border-amber-500/40 rounded-xl text-white outline-none"
                     required
                   />
@@ -2966,10 +3214,8 @@ export default function AdminPortal({ currentLang = 'en' }) {
                 <h3 className="font-bold text-rose-400 text-base">Suspend Government Officer</h3>
               </div>
               <button 
-                onClick={() => {
-                  setOfficerSuspendModalOpen(false);
-                  setSelectedOfficerForSuspend(null);
-                }} 
+                type="button"
+                onClick={handleCloseOfficerSuspend}
                 className="text-slate-400 hover:text-white"
               >
                 ✕
@@ -2995,7 +3241,10 @@ export default function AdminPortal({ currentLang = 'en' }) {
                 <label className="block text-rose-300 font-semibold mb-1">Mandatory Suspension Reason *</label>
                 <textarea
                   value={officerSuspendReason}
-                  onChange={(e) => setOfficerSuspendReason(e.target.value)}
+                  onChange={(e) => {
+                    setOfficerSuspendReason(e.target.value);
+                    if (officerSuspendError) setOfficerSuspendError('');
+                  }}
                   rows={3}
                   placeholder="e.g. Administrative suspension pending internal audit or unauthorized actions"
                   className="w-full px-3 py-2 bg-slate-950 border border-rose-500/40 rounded-xl text-white outline-none focus:border-rose-500"
@@ -3003,24 +3252,29 @@ export default function AdminPortal({ currentLang = 'en' }) {
                 />
               </div>
 
+              {officerSuspendError && (
+                <div className="p-2.5 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-400 text-xs flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                  <span>{officerSuspendError}</span>
+                </div>
+              )}
+
               <div className="pt-2 flex justify-end gap-2">
                 <button
                   type="button"
-                  onClick={() => {
-                    setOfficerSuspendModalOpen(false);
-                    setSelectedOfficerForSuspend(null);
-                  }}
-                  className="px-4 py-2 bg-slate-800 text-slate-300 rounded-xl font-medium"
+                  onClick={handleCloseOfficerSuspend}
+                  disabled={officerSuspendSubmitting}
+                  className="px-4 py-2 bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-300 rounded-xl font-medium"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
                   disabled={officerSuspendSubmitting}
-                  className="px-5 py-2 bg-rose-600 hover:bg-rose-500 text-white rounded-xl font-bold transition shadow-md shadow-rose-600/20 flex items-center gap-1.5"
+                  className="px-5 py-2 bg-rose-600 hover:bg-rose-500 disabled:opacity-60 text-white rounded-xl font-bold transition shadow-md shadow-rose-600/20 flex items-center gap-1.5"
                 >
                   {officerSuspendSubmitting ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : null}
-                  <span>Confirm Suspension</span>
+                  <span>{officerSuspendSubmitting ? 'Suspending...' : 'Confirm Suspension'}</span>
                 </button>
               </div>
             </form>
