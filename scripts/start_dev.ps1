@@ -3,12 +3,12 @@ Write-Host "========================================================" -Foregroun
 Write-Host "       Starting PASSKHADAM Platform (Dev Mode)" -ForegroundColor Cyan
 Write-Host "========================================================" -ForegroundColor Cyan
 
-$root = $PSScriptRoot
+$root = Split-Path -Parent $PSScriptRoot
 
 # Check if dependencies installed
 if (-not (Test-Path "$root\frontend\node_modules")) {
     Write-Host "[NOTICE] Frontend dependencies not found. Running setup..." -ForegroundColor Yellow
-    & "$root\setup.bat"
+    & "$PSScriptRoot\setup.bat"
 }
 
 # 1. Start FastAPI Backend in a new window

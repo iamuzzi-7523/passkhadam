@@ -133,6 +133,12 @@ npm run dev
 ```
 *Open `http://localhost:5173` in your browser.*
 
+### Helper Scripts (`scripts/` & Desktop Config)
+- **One-Click Dependency Setup**: `scripts\setup.bat` (Windows) or `./scripts/setup.sh` (Linux/macOS)
+- **Local Dev Stack Launcher**: `scripts\start_dev.bat`, `scripts\start_dev.ps1`, or `./scripts/start_dev.sh`
+- **Portable Desktop Packaging**: `scripts\build_exe.bat` (outputs to `frontend/dist-electron/`)
+- **Desktop Cloud Endpoint Template**: Copy `frontend/config.json.template` to `config.json` beside the executable (or inside `frontend/`) when overriding the default cloud API URL.
+
 ---
 
 ## 🧪 7. Demonstration Walkthrough (Viva Voce Flow)

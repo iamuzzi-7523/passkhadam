@@ -29,7 +29,7 @@ npm --version
 # 3. Install Backend Dependencies
 echo ""
 echo "[3/3] Installing Python dependencies (backend)..."
-DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." >/dev/null 2>&1 && pwd)"
 cd "$DIR/backend"
 python3 -m pip install -r requirements.txt
 
@@ -48,5 +48,5 @@ npm install
 cd "$DIR"
 echo ""
 echo "========================================================"
-echo "     Setup Complete! Run ./start_dev.sh to launch"
+echo "     Setup Complete! Run ./scripts/start_dev.sh to launch"
 echo "========================================================"

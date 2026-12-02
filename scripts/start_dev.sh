@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
+DIR="$(cd "$SCRIPT_DIR/.." >/dev/null 2>&1 && pwd)"
 
 echo "========================================================"
 echo "       Starting PASSKHADAM Platform (Dev Mode)"
@@ -8,7 +9,7 @@ echo ""
 
 if [ ! -d "$DIR/frontend/node_modules" ]; then
     echo "[NOTICE] frontend/node_modules not found. Running setup..."
-    bash "$DIR/setup.sh"
+    bash "$SCRIPT_DIR/setup.sh"
 fi
 
 # 1. Start FastAPI Backend in background

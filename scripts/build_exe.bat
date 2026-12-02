@@ -6,7 +6,7 @@ echo PASSKHADAM - Standalone Portable Windows Executable Builder
 echo =====================================================================
 echo.
 
-cd /d "%~dp0frontend"
+cd /d "%~dp0..\frontend"
 if not exist "package.json" (
     echo [ERROR] frontend/package.json not found!
     pause
@@ -45,7 +45,7 @@ echo.
 echo =====================================================================
 echo [SUCCESS] PassKhadam Portable Executable Built Successfully!
 echo Artifact Path:
-echo %~dp0frontend\dist-electron\PassKhadam-Portable-0.6.0.exe
+echo %~dp0..\frontend\dist-electron\PassKhadam-Portable-0.6.0.exe
 echo =====================================================================
 echo.
 pause
